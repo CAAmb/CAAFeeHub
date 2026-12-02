@@ -5048,7 +5048,7 @@ function clientTable(list, locked) {
           (monthCard().variancePct * 100) + '% either way.">' + (under ? "&darr; " : "&uarr; ") + money(Math.abs(m.diffToCard)) +
           (under ? " below" : " above") + " Proposed Fee</span>"
         : "") +
-      (m.belowCurrent ? ' <span class="pill bad" title="Lower than the fee the client pays today">below current</span>' : "") +
+      (m.belowCurrent ? ' <span class="pill bad" title="Lower than the fee the client pays today">below current fee</span>' : "") +
       (m.overCap ? ' <span class="pill bad" title="' +
           esc(m.overCapFunds.map(r => (r.fund ? r.fund.name : "fund") + " allows " + money(r.capValue) +
             ", drawing " + money(r.feeShare)).join(" · ")) + '">over platform cap' +
@@ -5793,7 +5793,7 @@ function attentionFor(ms, removed) {
   if (bandBelow) parts.push({ label: bandBelow + " below Proposed Fee", cls: "warn" });
   if (bandAbove) parts.push({ label: bandAbove + " above Proposed Fee", cls: "warn" });
   if (platform) parts.push({ label: platform + " platform issue" + (platform > 1 ? "s" : ""), cls: "bad" });
-  if (below) parts.push({ label: below + " below current", cls: "bad" });
+  if (below) parts.push({ label: below + " below current fee", cls: "bad" });
   return { parts, total: gone + tier + band + platform + below };
 }
 
@@ -9493,7 +9493,7 @@ function reportFlags(m) {
   const f = [];
   if (m.baseFee == null) f.push("no rate");
   if (m.outsideBand) f.push(m.diffToCard < 0 ? "↓ below Proposed Fee" : "↑ above Proposed Fee");
-  if (m.belowCurrent) f.push("below current");
+  if (m.belowCurrent) f.push("below current fee");
   if (m.overCap) f.push("over platform cap" + (m.maxFee != null ? " — max " + money(Math.floor(m.maxFee)) : ""));
   if (m.underMinBalance.length) f.push("under platform minimum");
   if (m.mode === "Variable" && m.unsetFunds) f.push(m.unsetFunds + " fund" + (m.unsetFunds > 1 ? "s" : "") + " unset");
@@ -9644,7 +9644,7 @@ function buildReport(opts) {
       "<i>no rate</i> — the category has no rate card entry, so the fee is not set. " +
       "<i>below / above Proposed Fee</i> — the adviser fee is more than " + (monthCard().variancePct * 100) +
         "% under or over the Proposed Fee. " +
-      "<i>below current</i> — lower than the client pays today. " +
+      "<i>below current fee</i> — lower than the client pays today. " +
       "<i>over platform cap</i> — more than the platform will let us draw from an account; the maximum is shown. " +
       "<i>under platform minimum</i> — the balance is below what the platform needs before it will process a fee at all. " +
       "<i>funds unset</i> — priced by fund, and a fund has no fee type, so it charges nothing. " +
@@ -9740,7 +9740,7 @@ function exportCsv() {
   for (const m of list) {
     const flags = [m.baseFee == null ? "no rate" : "",
       m.outsideBand ? (m.diffToCard < 0 ? "below Proposed Fee" : "above Proposed Fee") : "",
-      m.belowCurrent ? "below current" : "",
+      m.belowCurrent ? "below current fee" : "",
       m.overCap ? "over platform cap" + (m.maxFee != null ? " (max " + Math.floor(m.maxFee) + ")" : "") : "",
       m.underMinBalance.length ? "under platform minimum" : ""].filter(Boolean).join("; ");
     lines.push([m.masterId, m.name, m.adviser, m.region, m.category, m.rows.length,
