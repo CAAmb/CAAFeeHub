@@ -5038,12 +5038,15 @@ function clientTable(list, locked) {
   for (const m of list) {
     const open = !!state.expanded[m.masterId];
     const added = addedFunds(currentRun(), m.masterId);
-    /* Direction matters more than the fact of being off band: under the rate
-       card is money left behind, over it is money gained. Colour says which. */
+    /* Direction matters more than the fact of being outside the band: under the
+       Proposed Fee is money left behind, over it is money gained. Colour and the
+       words both say which. */
     const under = m.outsideBand && m.diffToCard != null && m.diffToCard < 0;
     const bandFlag = (m.outsideBand
-        ? ' <span class="pill ' + (under ? "bad" : "ok") + '" title="' + (under ? "Below" : "Above") + " the Proposed Fee by more than " +
-          (monthCard().variancePct * 100) + '%">' + (under ? "&darr; " : "&uarr; ") + money(Math.abs(m.diffToCard)) + " off band</span>"
+        ? ' <span class="pill ' + (under ? "bad" : "ok") + '" title="The adviser fee is ' + money(Math.abs(m.diffToCard)) + " " +
+          (under ? "below" : "above") + " the Proposed Fee of " + money(m.rateCardFee) + ". Flagged when it is more than " +
+          (monthCard().variancePct * 100) + '% either way.">' + (under ? "&darr; " : "&uarr; ") + money(Math.abs(m.diffToCard)) +
+          (under ? " below" : " above") + " Proposed Fee</span>"
         : "") +
       (m.belowCurrent ? ' <span class="pill bad" title="Lower than the fee the client pays today">below current</span>' : "") +
       (m.overCap ? ' <span class="pill bad" title="' +
@@ -5572,15 +5575,15 @@ function viewExceptions() {
         : none("No fee falls below the current fee.") },
 
     { key: "offband", tone: "warn", count: off.length, note: "clients",
-      tile: "Off band", title: "Fees outside the " + (rc.variancePct * 100) + "% band",
-      sub: "A warning only — advisers are not blocked from setting these.",
+      tile: "Above / below Proposed Fee", title: "Adviser fees more than " + (rc.variancePct * 100) + "% above or below the Proposed Fee",
+      sub: "A warning only — advisers are not blocked from setting these. A negative difference is below the Proposed Fee.",
       body: () => off.length
         ? '<table><thead><tr><th>Master client</th><th>Adviser</th><th class="num">Proposed Fee</th>' +
           '<th class="num">Adviser fee</th><th class="num">Difference</th></tr></thead><tbody>' +
           off.map(m => "<tr><td>" + esc(m.name) + "</td><td>" + esc(m.adviser) + '</td><td class="num">' + money(m.rateCardFee) +
             '</td><td class="num">' + money(m.fee) + '</td><td class="num">' + money(m.diffToCard) + "</td></tr>").join("") +
           "</tbody></table>"
-        : none("No fee sits outside the band.") },
+        : none("No adviser fee is far enough from its Proposed Fee to flag.") },
 
     /* Cap breaches are per account, so this lists accounts rather than clients —
        the fund is where the number has to change. */
@@ -5778,6 +5781,8 @@ function viewApprovals() {
 function attentionFor(ms, removed) {
   const parts = [];
   const band = ms.filter(m => m.outsideBand).length;
+  const bandBelow = ms.filter(m => m.outsideBand && m.diffToCard < 0).length;
+  const bandAbove = band - bandBelow;
   const platform = ms.filter(m => m.overCap || m.underMinBalance.length).length;
   const below = ms.filter(m => m.belowCurrent).length;
   const gone = (removed || []).length;
@@ -5785,7 +5790,8 @@ function attentionFor(ms, removed) {
   if (gone) parts.push({ label: gone + " removed", cls: "bad" });
   /* Singular reads badly in an email, and this line goes in one. */
   if (tier) parts.push({ label: tier + (tier === 1 ? " changes tier" : " change tier"), cls: "warn" });
-  if (band) parts.push({ label: band + " off band", cls: "warn" });
+  if (bandBelow) parts.push({ label: bandBelow + " below Proposed Fee", cls: "warn" });
+  if (bandAbove) parts.push({ label: bandAbove + " above Proposed Fee", cls: "warn" });
   if (platform) parts.push({ label: platform + " platform issue" + (platform > 1 ? "s" : ""), cls: "bad" });
   if (below) parts.push({ label: below + " below current", cls: "bad" });
   return { parts, total: gone + tier + band + platform + below };
@@ -5810,7 +5816,7 @@ function approvalDetail(adviser, ms) {
       '</td><td class="num">' + signed(m.variance) + "</td>" +
       "<td>" + esc(feeTypeLabel(m)) + "</td>" +
       "<td>" + (flags.length
-        ? flags.map(f => '<span class="pill ' + (/off band/.test(f) ? "warn" : "bad") + '">' + esc(f) + "</span>").join(" ")
+        ? flags.map(f => '<span class="pill ' + (/Proposed Fee/.test(f) ? "warn" : "bad") + '">' + esc(f) + "</span>").join(" ")
         : '<span class="small muted">&mdash;</span>') + "</td></tr>";
     if (m.comment) {
       h += '<tr><td colspan="8" class="small muted" style="padding-top:0"><strong>Note:</strong> ' + esc(m.comment) + "</td></tr>";
@@ -7269,7 +7275,7 @@ function reviewSections(ro) {
         surchargeWorkedExample(rc) },
 
     { key: "rules", title: "Rules",
-      sub: "The minimum fee, the direct debit split, and the warning band",
+      sub: "The minimum fee, the direct debit split, and the above / below Proposed Fee warning",
       meta: rc.absoluteMinimum > 0 ? "minimum " + money(rc.absoluteMinimum) : "",
       warn: rc.absoluteMinimum > 0 ? "" : "no minimum fee set",
       body: () =>
@@ -7289,10 +7295,11 @@ function reviewSections(ro) {
           : "<br><br>Set a <strong>FUM % minimum</strong> to turn on the direct debit split for clients too small to carry the " +
             "minimum fee as a percentage.") +
         "</div>" +
-        '<div class="spacer"></div><div class="field"><label>Soft warning band (fraction, e.g. 0.10)</label>' +
+        '<div class="spacer"></div><div class="field"><label>Above / below Proposed Fee warning (fraction, e.g. 0.10)</label>' +
         '<input type="number" step="0.01" data-rc="scalar" data-f="variancePct" value="' + rc.variancePct + '"' + ro + "></div>" +
-        '<div class="spacer"></div><div class="small muted">How far an adviser\'s fee may sit from the rate card fee before it is ' +
-        "flagged <strong>off band</strong>, in either direction. " + (rc.variancePct * 100) + "% at this setting. A warning only " +
+        '<div class="spacer"></div><div class="small muted">How far an adviser\'s fee may sit from the Proposed Fee before it is ' +
+        "flagged <strong>below Proposed Fee</strong> or <strong>above Proposed Fee</strong>. " + (rc.variancePct * 100) +
+        "% at this setting. A warning only " +
         "&mdash; nobody is blocked from setting a fee outside it, and it changes no number.</div>" },
 
     { key: "gst", title: "GST",
@@ -9485,7 +9492,7 @@ const signed = n => (n == null || !isFinite(n)) ? "—"
 function reportFlags(m) {
   const f = [];
   if (m.baseFee == null) f.push("no rate");
-  if (m.outsideBand) f.push((m.diffToCard < 0 ? "↓" : "↑") + " off band");
+  if (m.outsideBand) f.push(m.diffToCard < 0 ? "↓ below Proposed Fee" : "↑ above Proposed Fee");
   if (m.belowCurrent) f.push("below current");
   if (m.overCap) f.push("over platform cap" + (m.maxFee != null ? " — max " + money(Math.floor(m.maxFee)) : ""));
   if (m.underMinBalance.length) f.push("under platform minimum");
@@ -9635,7 +9642,8 @@ function buildReport(opts) {
   if (anyFlag) {
     h += '<div class="legend"><b>Flags.</b> ' +
       "<i>no rate</i> — the category has no rate card entry, so the fee is not set. " +
-      "<i>off band</i> — more than " + (monthCard().variancePct * 100) + "% from the proposed fee. " +
+      "<i>below / above Proposed Fee</i> — the adviser fee is more than " + (monthCard().variancePct * 100) +
+        "% under or over the Proposed Fee. " +
       "<i>below current</i> — lower than the client pays today. " +
       "<i>over platform cap</i> — more than the platform will let us draw from an account; the maximum is shown. " +
       "<i>under platform minimum</i> — the balance is below what the platform needs before it will process a fee at all. " +
@@ -9730,7 +9738,8 @@ function exportCsv() {
     "Fee Type", "Adviser fee", "% of FUM", "Movement", "Payment source", "Comment", "Flags"];
   const lines = [head];
   for (const m of list) {
-    const flags = [m.baseFee == null ? "no rate" : "", m.outsideBand ? "off band" : "",
+    const flags = [m.baseFee == null ? "no rate" : "",
+      m.outsideBand ? (m.diffToCard < 0 ? "below Proposed Fee" : "above Proposed Fee") : "",
       m.belowCurrent ? "below current" : "",
       m.overCap ? "over platform cap" + (m.maxFee != null ? " (max " + Math.floor(m.maxFee) + ")" : "") : "",
       m.underMinBalance.length ? "under platform minimum" : ""].filter(Boolean).join("; ");
