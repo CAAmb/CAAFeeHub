@@ -2636,7 +2636,6 @@ async function publishRun(key, recs, fileName, existed) {
     paintSaveState();
     render();
     toast(recs.length.toLocaleString("en-AU") + " rows imported for " + monthLabel(key) + ".", "good");
-    celebrate();
   } catch (e) {
     /* The run is not on the site, so it must not look as though it is. */
     delete state.runs[key];
@@ -2827,11 +2826,16 @@ const pct = n => (n == null || !isFinite(n)) ? "—" : (n * 100).toFixed(3) + "%
 const num = v => { const n = parseFloat(String(v).replace(/[$,\s]/g, "")); return isFinite(n) ? n : 0; };
 const monthLabel = k => k ? new Date(k + "-01T00:00:00").toLocaleDateString("en-AU", { month: "long", year: "numeric" }) : "—";
 
-/* Locking a run is the one moment in the month that is actually finished, so it
-   gets a moment. Canvas rather than a few hundred DOM nodes, and it sits out
-   entirely for anyone who has asked for reduced motion. */
-function celebrate() {
+/* The month's three finish lines get a moment: an adviser submitting, the last
+   adviser approved, and the run locked. Canvas rather than a few thousand DOM
+   nodes, and it sits out entirely for anyone who has asked for reduced motion.
+
+   `size` scales everything: 1 the default, 2 for everyone approved, 3 for the
+   lock. From 2 up a rain of confetti also falls from the top of the screen. */
+const CELEBRATE = { submit: 1.6, allApproved: 2.2, lock: 3 };
+function celebrate(size) {
   if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const S = Math.max(1, size || 1);
   const cv = document.createElement("canvas");
   cv.style.cssText = "position:fixed;inset:0;width:100%;height:100%;pointer-events:none;z-index:99999";
   document.body.appendChild(cv);
@@ -2840,12 +2844,23 @@ function celebrate() {
   cv.width = innerWidth * dpr; cv.height = innerHeight * dpr;
   ctx.scale(dpr, dpr);
 
-  const COLOURS = ["#def5ff", "#eba380", "#2a78d6", "#1baf7a", "#eda100",
-                   "#e6976e", "#ffffff", "#5ec8f0", "#f2c14e", "#16344a"];
+  /* Coastal's own palette only: Navy, Sky Blue, Sunrise Peach, Concrete and
+     white, with a deeper navy and peach for depth. Weighted by repeating, and
+     weighted per theme — navy disappears into the dark theme and white into the
+     light one, so each leans on the colours that show. */
+  const t = document.documentElement.dataset.theme;
+  const dark = t === "dark" || (t !== "light" && window.matchMedia &&
+    window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const COLOURS = dark
+    ? ["#def5ff", "#def5ff", "#def5ff", "#eba380", "#eba380", "#eba380", "#e6976e",
+       "#ffffff", "#ffffff", "#e5e5e5", "#16344a"]
+    : ["#0f2433", "#0f2433", "#0f2433", "#16344a", "#eba380", "#eba380", "#eba380",
+       "#e6976e", "#e6976e", "#def5ff", "#e5e5e5"];
   const rand = (a, b) => a + Math.random() * (b - a);
   const bits = [];
 
   function burst(x, y, aim, spread, count, power) {
+    count = Math.round(count * S);
     for (let i = 0; i < count; i++) {
       const angle = aim + rand(-spread, spread);
       const speed = power * rand(0.55, 1.25);
@@ -2885,12 +2900,23 @@ function celebrate() {
       burst(W + 20, H * 0.62, -Math.PI * 0.78, 0.30, 80, 29);
     }}
   ];
+  /* Bigger moments: a rain across the whole width from above, then a final
+     pair of cannons, so the screen stays full for longer. */
+  if (S >= 2) {
+    const rain = n => { for (let i = 0; i < 8; i++) burst(W * (i + 0.5) / 8, -20, Math.PI / 2, 0.9, n, 4); };
+    waves.push({ at: 24, fn: () => rain(14) });
+    waves.push({ at: 70, fn: () => rain(12) });
+    waves.push({ at: 90, fn: () => {
+      burst(-20, H * 0.85, -Math.PI * 0.28, 0.32, 70, 30);
+      burst(W + 20, H * 0.85, -Math.PI * 0.72, 0.32, 70, 30);
+    }});
+  }
 
-  const LIFE = 420;
+  const LIFE = S >= 2 ? 560 : 420;
   let frame = 0;
   /* rAF stops in a backgrounded tab, which would leave a frozen layer of
      confetti over the page until it was focused again. Sweep it up regardless. */
-  const sweep = setTimeout(() => cv.remove(), 14000);
+  const sweep = setTimeout(() => cv.remove(), 18000);
   const done = () => { clearTimeout(sweep); cv.remove(); };
 
   (function tick() {
@@ -4742,7 +4768,7 @@ function renderTopActions() {
       delete r._frozen;
     }
     setStatus("Locked");
-    celebrate();
+    celebrate(CELEBRATE.lock);
   });
   if ($("#btnUnlock")) $("#btnUnlock").addEventListener("click", () => {
     if (!confirm("Reopen " + monthLabel(state.runKey) + "?\n\nAdvisers will be able to change their clients again, and approvals already given still stand. Only reopen if something needs correcting.")) return;
@@ -8437,6 +8463,7 @@ function wire() {
     if (!confirm("Submit your " + monthLabel(state.runKey) + " clients for approval? They become read-only until approved or sent back.")) return;
     setAdviserStatus(me, "Submitted");
     toast("Submitted for approval.", "good");
+    celebrate(CELEBRATE.submit);
     render();
     await notifySubmitted(currentRun(), me);
   });
@@ -8444,9 +8471,19 @@ function wire() {
   /* --- approvals --- */
   document.querySelectorAll("[data-appr]").forEach(el =>
     el.addEventListener("click", async () => {
+      const c = state.calc;
+      const outstanding = () => [...new Set(c.masters.map(m => m.adviser))]
+        .filter(a => a && adviserState(a).status !== "Approved");
+      const wasLeft = outstanding().length;
       setAdviserStatus(el.dataset.appr, "Approved");
       render();
-      toast(el.dataset.appr + " approved.", "good");
+      /* The last approval of the month is its own finish line. */
+      if (wasLeft > 0 && outstanding().length === 0) {
+        toast("Every adviser approved for " + monthLabel(state.runKey) + ". Ready to lock.", "good");
+        celebrate(CELEBRATE.allApproved);
+      } else {
+        toast(el.dataset.appr + " approved.", "good");
+      }
       await notifyApproved(currentRun(), el.dataset.appr);
     }));
   document.querySelectorAll("[data-ret]").forEach(el =>
