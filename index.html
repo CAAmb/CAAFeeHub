@@ -5424,7 +5424,7 @@ function viewMyClients() {
       "right figure and say why. The Xplan figure stays on screen and your regional manager is told.</li>" +
       "<li>Leave <strong>Adviser fee</strong> alone to accept the <strong>Proposed Fee</strong> (hover over it for the workings). " +
       "Type over it to set your own; clearing the box hands the client back to the Proposed Fee. An arrow under the category " +
-      "means the Proposed Fee has moved the client into another tier &mdash; update the category in Xplan once agreed.</li>" +
+      "means the Proposed Fee has moved the client into another tier &mdash; Advice Operations updates the category in Xplan once agreed.</li>" +
       "<li>To price fund by fund, pick <strong>Fixed fee</strong> or <strong>%</strong> on any individual fund. The client's fee then " +
       "becomes the sum of the funds &mdash; a fund percentage is charged on that fund's own balance &mdash; and any fund left unset " +
       "charges nothing. Click the picked one again to undo it.</li>" +
@@ -5685,7 +5685,7 @@ function categoryCell(m, locked) {
   return esc(m.category || "—") +
     (m.mappedTo ? '<div class="small muted">' + (m.pricing === "minimum" ? "tier " : "prices as ") + esc(m.mappedTo) + "</div>" : "") +
     (m.proposedTier ? '<div><span class="pill ' + (m.tierMove === "up" ? "warn" : "info") + ' tiermove" title="' +
-      esc(why + ". Proposed: " + m.proposedTier + ". Update the category in Xplan once agreed.") + '">' +
+      esc(why + ". Proposed: " + m.proposedTier + ". Advice Operations updates the category in Xplan once agreed.") + '">' +
       arrow + esc(m.proposedTier) + "</span></div>" : "") +
     (m.baseFee == null ? ' <span class="pill bad" title="This category is not on the rate card' +
       (m.pricing === "minimum" ? ", so the tier cannot be checked. The fee is still priced." : ".") +
@@ -6030,7 +6030,7 @@ function viewExceptions() {
               '<div class="small muted">' + esc(tierUpSum(m)) + "</div></td>" +
             "</tr>").join("") + "</tbody></table>" +
           '<div class="spacer"></div><div class="small muted">Nothing here is blocked. ' +
-          "A client changing tier is normal &mdash; once the fee is agreed, update the category in Xplan.</div>"
+          "A client changing tier is normal &mdash; once the fee is agreed, Advice Operations updates the category in Xplan.</div>"
         : none("No client is changing tier.") },
 
     { key: "ambiguous", tone: "warn", count: c.ambiguous.length, note: "codes",
