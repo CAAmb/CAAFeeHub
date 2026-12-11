@@ -275,6 +275,13 @@ td{padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
 tr.acct td{background:var(--surface-2);font-size:.8rem;color:var(--ink-2)}
 tbody tr:hover td{background:var(--row-hover)}
 tbody tr.acct:hover td{background:var(--row-hover-2)}
+/* An expanded client and its accounts read as one block: a box round the lot,
+   and the client line tinted so it is plain whose accounts these are. */
+tr.grp-head td{background:color-mix(in srgb,var(--s1) 12%,var(--surface));border-top:2px solid var(--s1)}
+tbody tr.grp-head:hover td{background:color-mix(in srgb,var(--s1) 18%,var(--surface))}
+tr.grp td:first-child{border-left:2px solid var(--s1)}
+tr.grp td:last-child{border-right:2px solid var(--s1)}
+tr.grp-end td{border-bottom:2px solid var(--s1)}
 .num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .tbl-wrap{overflow:auto;max-height:calc(100vh - 300px);border-radius:0 0 var(--r-lg) var(--r-lg)}
 /* For a table inside a card body rather than filling one: scrolls sideways if
@@ -772,9 +779,14 @@ const LIST_TITLES = {
   /* Holds mark-offs only — a thread id, who ticked it and when. No client name
      ever reaches it; the names live in the dump file and in memory, the same
      way the fee extract is handled. */
-  csa: "Fee Calculator CSA"
+  csa: "Fee Calculator CSA",
+  /* Who changed which setting, when, from what to what. Written by the app on
+     every save of the rate card, the pricing sheet, the funds and People; read
+     only on Settings → Audit trail, which only an Admin can open. No client
+     data ever goes in it. */
+  audit: "Fee Calculator Audit"
 };
-const OPTIONAL_LISTS = ["notifications", "csa"];
+const OPTIONAL_LISTS = ["notifications", "csa", "audit"];
 
 /* The app never sends email. It writes a row and a Power Automate flow sends
    it, which keeps Mail.Send off this application's permissions, keeps the
@@ -940,6 +952,12 @@ const EXPECTED_SCHEMA = {
     { name: "DisputedAt", type: "dateTime" },
     { name: "Note",       type: "note" }
   ]},
+  /* One row per saved settings change. Title is the one-line summary. */
+  audit: { title: LIST_TITLES.audit, kind: "list", optional: true, columns: [
+    { name: "Area",      type: "text" },
+    { name: "ChangedBy", type: "text" },
+    { name: "Details",   type: "note" }
+  ]},
   advisers: { title: LIST_TITLES.advisers, kind: "list", columns: [
     { name: "AccessRole",  type: "choice", choices: ROLES },
     { name: "Region",      type: "choice" },
@@ -1014,11 +1032,10 @@ const EMPTY_PRICING = {
   /* Marginal FUM bands, one ladder per client type, in the same {from, rate}
      shape the surcharge bands use so surchargeFor() prices both. */
   ladders: { NEW: [], EXISTING: [] },
-  /* Service tiers. A client's package is the one in the same position as the
-     FUM band they fall in, on their client type's ladder. `from` is the
-     package FEE — the least the ongoing fee can be in it — kept under its old
-     name because the stored figures were already the fees. cas/mtf are the
-     Centrelink admin fees for a client on that package. See priceAdvice(). */
+  /* Service tiers. A client's package is the highest one whose `from` their
+     ongoing fee reaches — one set of thresholds for new and existing. There is
+     no package fee. cas/mtf are the Centrelink admin fees for a client on that
+     package. See priceAdvice(). */
   packages: [],                       // { name, from, cas, mtf }
   noCsa: { cas: 0, mtf: 0 },          // the same two fees for a client with no agreement
   claims: {
@@ -1559,7 +1576,20 @@ async function spResolve() {
 }
 
 const spPath = key => "/sites/" + sp.siteId + "/lists/" + sp.lists[key];
-const spItems = async key => (await graph(spPath(key) + "/items?expand=fields&$top=999")).value || [];
+/* Every page, not just the first. Graph hands back at most 999 items a call,
+   and the Overrides list passes that after two years or so of months — at which
+   point a month's rows would quietly stop loading. */
+async function graphAll(path) {
+  let out = [], next = path;
+  while (next) {
+    const d = await graph(next);
+    out = out.concat((d && d.value) || []);
+    const link = d && d["@odata.nextLink"];
+    next = link ? String(link).replace(/^https:\/\/graph\.microsoft\.com\/v1\.0/, "") : null;
+  }
+  return out;
+}
+const spItems = key => graphAll(spPath(key) + "/items?expand=fields&$top=999");
 const spCreate = (key, fields) => graph(spPath(key) + "/items", { method: "POST", body: { fields } });
 const spUpdate = (key, id, fields) => graph(spPath(key) + "/items/" + id + "/fields", { method: "PATCH", body: fields });
 const spDelete = (key, id) => graph(spPath(key) + "/items/" + id, { method: "DELETE" });
@@ -1782,6 +1812,10 @@ async function loadReference() {
   const funds = await spItems("funds");
   sp.fundIds = funds.map(i => i.id);
   state.funds = funds.map(i => fundFromRow(i.fields || {}));
+  /* What the audit trail compares the next save against. */
+  auditSetBase("rateCard");
+  auditSetBase("funds");
+  auditSetBase("advisers");
 }
 
 /* Metadata only. The extract behind each run is a file and is fetched when
@@ -1841,17 +1875,27 @@ async function loadRun(key) {
     let ov = {};
     try { ov = JSON.parse(f.OverridesJson || "{}"); } catch (e) { /* one bad row must not sink the month */ }
     Object.assign(run.overrides, ov);
-    sp.lastOverride[key][adviser] = JSON.stringify(ov);
-    run.adviserStatus[adviser] = {
-      status: ADVISER_STATUS.includes(f.AdviserStatus) ? f.AdviserStatus : "Not started",
-      submittedAt: f.SubmittedAt || null,
-      approvedAt: f.ApprovedAt || null,
-      approver: personName(f.Approver),
-      note: String(f.ReturnNote || "")
-    };
+    run.adviserStatus[adviser] = adviserStatusFrom(f);
+    /* The same stamp writeRun() compares against. It used to be the bare JSON
+       here, which never matched — so the first save after opening a month
+       rewrote every adviser's row from this browser's copy, and could put back
+       over somebody else's newer work. */
+    sp.lastOverride[key][adviser] = overrideStamp(JSON.stringify(ov), run.adviserStatus[adviser]);
   }
   run.loaded = true;
 }
+
+function adviserStatusFrom(f) {
+  return {
+    status: ADVISER_STATUS.includes(f.AdviserStatus) ? f.AdviserStatus : "Not started",
+    submittedAt: f.SubmittedAt || null,
+    approvedAt: f.ApprovedAt || null,
+    approver: personName(f.Approver),
+    note: String(f.ReturnNote || "")
+  };
+}
+const overrideStamp = (json, st) => json + "|" + st.status + "|" + (st.note || "") + "|" +
+  (st.submittedAt || "") + "|" + (st.approvedAt || "");
 
 /* ---- the CSA tracker ----
    The dump is one file that each week's replaces. SharePoint keeps the previous
@@ -2076,6 +2120,7 @@ async function writeRateCard() {
   const fields = { CardJson: JSON.stringify(card), IsActive: true, Title: card.version || "Current" };
   if (sp.rateCardId) await spUpdate("rateCard", sp.rateCardId, fields);
   else sp.rateCardId = (await spCreate("rateCard", { ...fields, EffectiveFrom: new Date().toISOString() })).id;
+  await auditSaved("rateCard");
 }
 
 /* Row by row, because the fund table is edited a row at a time and a whole-list
@@ -2090,6 +2135,7 @@ async function writeFunds() {
     const gone = sp.fundIds.pop();
     if (gone) await spDelete("funds", gone);
   }
+  await auditSaved("funds");
 }
 
 async function writeAdvisers() {
@@ -2102,6 +2148,7 @@ async function writeAdvisers() {
     const gone = sp.adviserIds.pop();
     if (gone) await spDelete("advisers", gone);
   }
+  await auditSaved("advisers");
 }
 
 async function writeRun() {
@@ -2161,7 +2208,7 @@ async function writeRun() {
       toast("Note history for " + dropped + " client" + (dropped === 1 ? "" : "s") +
         " was dropped to fit the month in. Fees and comments are unaffected.", "bad");
     }
-    const stamp = json + "|" + st.status + "|" + (st.note || "") + "|" + (st.submittedAt || "") + "|" + (st.approvedAt || "");
+    const stamp = overrideStamp(json, st);
     if (sp.lastOverride[key][adviser] === stamp) continue;      // nothing changed for this adviser
     const fields = {
       Title: key + " — " + adviser,
@@ -2174,6 +2221,287 @@ async function writeRun() {
     else sp.overrideIds[key][adviser] = (await spCreate("overrides", fields)).id;
     sp.lastOverride[key][adviser] = stamp;
   }
+}
+
+/* =========================================================================
+   Audit trail
+
+   Every save of the rate card, the pricing sheet, the funds or People writes
+   one row per area saying what changed: who, when, and each setting's old and
+   new value. Compared against the last version this browser saved or loaded,
+   so a change somebody else made (brought in by the live refresh below) is
+   never written down as yours. Swallows its own failures — a missing audit
+   list must never stop a setting from saving.
+   ========================================================================= */
+const audit = { base: {} };
+
+function auditSnapshot(what) {
+  if (what === "rateCard") return JSON.parse(JSON.stringify(state.rateCard || {}));
+  if (what === "funds") return (state.funds || []).map(f => ({
+    name: f.name, aliases: (f.aliases || []).join(", "), capPct: f.capPct, capAmount: f.capAmount,
+    capInclGst: f.capInclGst, minBalance: f.minBalance, active: f.active, notes: f.notes || "" }));
+  if (what === "advisers") return (state.advisers || []).map(a => ({
+    name: a.name, role: a.role, region: a.region, email: a.email, active: a.active }));
+  return null;
+}
+function auditSetBase(what) { audit.base[what] = JSON.stringify(auditSnapshot(what)); }
+
+/* Flattens to "categories › Platinum › annual" = 22000. Array items are named by
+   their `name` where they have one, so a change reads as the thing it is to. */
+function auditFlat(o, prefix, out) {
+  if (Array.isArray(o)) {
+    const seen = {};
+    o.forEach((v, i) => {
+      let label = v && typeof v === "object" && !Array.isArray(v) && (v.name || v.id) ? String(v.name || v.id) : "#" + (i + 1);
+      seen[label] = (seen[label] || 0) + 1;
+      if (seen[label] > 1) label += " (" + seen[label] + ")";
+      auditFlat(v, prefix ? prefix + " › " + label : label, out);
+    });
+  } else if (o && typeof o === "object") {
+    for (const k of Object.keys(o)) auditFlat(o[k], prefix ? prefix + " › " + k : k, out);
+  } else {
+    out[prefix] = o;
+  }
+  return out;
+}
+
+function auditDiff(a, b) {
+  const fa = auditFlat(a, "", {}), fb = auditFlat(b, "", {});
+  const keys = [...new Set(Object.keys(fa).concat(Object.keys(fb)))];
+  const fmt = v => v === undefined || v === null ? "—" : v === "" ? "(blank)"
+    : typeof v === "number" ? String(Number(v.toFixed(6))) : String(v);
+  const changed = keys.filter(k => String(fa[k]) !== String(fb[k]));
+  /* A whole item added or removed is one line, not one per field. */
+  const parent = k => k.includes(" › ") ? k.slice(0, k.lastIndexOf(" › ")) : "";
+  const groups = new Map();
+  for (const k of changed) { const p = parent(k); if (!groups.has(p)) groups.set(p, []); groups.get(p).push(k); }
+  const lines = [];
+  for (const [p, ks] of groups) {
+    const all = keys.filter(k => parent(k) === p);
+    if (p && ks.length === all.length && ks.every(k => fa[k] === undefined)) { lines.push(p + ": added"); continue; }
+    if (p && ks.length === all.length && ks.every(k => fb[k] === undefined)) { lines.push(p + ": removed"); continue; }
+    for (const k of ks) lines.push(k + ": " + fmt(fa[k]) + " → " + fmt(fb[k]));
+  }
+  return lines;
+}
+
+async function logAudit(area, lines) {
+  if (!sp.lists.audit || !lines.length) return;
+  const shown = lines.slice(0, 200);
+  const details = shown.join("\n") + (lines.length > shown.length ? "\n…and " + (lines.length - shown.length) + " more" : "");
+  const id = state.identity || {};
+  try {
+    await spCreate("audit", {
+      Title: (area + ": " + (lines.length === 1 ? lines[0] : lines.length + " changes — " + lines[0])).slice(0, 255),
+      Area: area,
+      ChangedBy: noteAuthor() + (id.email ? " (" + id.email + ")" : ""),
+      Details: details.slice(0, 60000)
+    });
+    audit.cache = null;
+  } catch (e) {
+    console.warn("[audit] could not record a change", e);
+  }
+}
+
+async function auditSaved(what) {
+  const before = audit.base[what];
+  const now = auditSnapshot(what);
+  audit.base[what] = JSON.stringify(now);
+  if (before == null) return;
+  const old = JSON.parse(before);
+  if (what === "rateCard") {
+    const strip = c => { const x = { ...c }; delete x.pricing; return x; };
+    await logAudit("Rate card", auditDiff(strip(old), strip(now)));
+    await logAudit("Pricing calculator", auditDiff(old.pricing || {}, now.pricing || {}));
+  } else {
+    await logAudit(what === "funds" ? "Funds" : "People", auditDiff(old, now));
+  }
+}
+
+/* =========================================================================
+   Live updates
+
+   Everything is read once at sign-in, so somebody else's change used to stay
+   invisible until a reload. Now, every 30 seconds, each list is asked only for
+   its item ids and modified times — a few hundred bytes — and only a list that
+   has actually moved is read in full. Changes are brought in quietly, and never
+   while this browser is mid-edit: not with anything unsaved, not with a box
+   focused, not with a dialog open. They are simply picked up on the next tick.
+   ========================================================================= */
+const LIVE_LISTS = ["rateCard", "funds", "advisers", "runs", "overrides"];
+const LIVE_EVERY = 30000;
+const live = { timer: null, busy: false, stamps: {}, renderPending: false };
+
+async function listStamp(key) {
+  const items = await graphAll(spPath(key) + "/items?$select=id,lastModifiedDateTime&$top=999");
+  return items.map(i => i.id + ":" + (i.lastModifiedDateTime || i.eTag || JSON.stringify(i.fields || "")))
+    .sort().join("|");
+}
+
+function liveQuiet() {
+  if (state.authState !== "ready" || document.hidden) return false;
+  if (saver.busy || saver.pending.size || state.saveState === "error") return false;
+  if (document.querySelector(".modal-back")) return false;
+  const a = document.activeElement;
+  return !(a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+}
+
+async function liveApply(key) {
+  if (key === "rateCard") {
+    const cards = await spItems("rateCard");
+    const active = cards.find(i => (i.fields || {}).IsActive) || cards[cards.length - 1];
+    if (!active) return false;
+    const f = active.fields || {};
+    /* What this browser saved last comes back byte for byte. */
+    if (active.id === sp.rateCardId && f.CardJson === JSON.stringify(state.rateCard)) return false;
+    let card;
+    try { card = JSON.parse(f.CardJson || "{}"); } catch (e) { return false; }
+    const next = hydrateCard(card);
+    if (!next.version) next.version = String(f.Title || "");
+    if (JSON.stringify(next) === JSON.stringify(state.rateCard)) return false;
+    sp.rateCardId = active.id;
+    state.rateCard = next;
+    auditSetBase("rateCard");
+    return true;
+  }
+  if (key === "funds") {
+    const items = await spItems("funds");
+    const next = items.map(i => fundFromRow(i.fields || {}));
+    /* Compared as they are written, so key order or an unsaved helper field
+       on the screen's copy never reads as somebody else's change. */
+    if (JSON.stringify(next.map(fundToFields)) === JSON.stringify(state.funds.map(fundToFields))) return false;
+    sp.fundIds = items.map(i => i.id);
+    state.funds = next;
+    auditSetBase("funds");
+    return true;
+  }
+  if (key === "advisers") {
+    const items = await spItems("advisers");
+    const next = items.map(i => adviserFromRow(i.fields || {}));
+    if (JSON.stringify(next.map(adviserToFields)) === JSON.stringify(state.advisers.map(adviserToFields))) return false;
+    sp.adviserIds = items.map(i => i.id);
+    state.advisers = next;
+    auditSetBase("advisers");
+    return true;
+  }
+  if (key === "runs") return refreshRunIndex();
+  if (key === "overrides") return refreshOverrides();
+  return false;
+}
+
+/* The month list, updated in place: a loaded month keeps its rows and edits,
+   and only reloads if its extract has been replaced underneath it. */
+async function refreshRunIndex() {
+  const items = await spItems("runs");
+  let changed = false;
+  const seen = new Set();
+  for (const i of items) {
+    const f = i.fields || {};
+    const key = String(f.Title || "");
+    if (!/^\d{4}-\d{2}$/.test(key)) continue;
+    seen.add(key);
+    sp.runIds[key] = i.id;
+    let snap = {};
+    try { snap = JSON.parse(f.RateCardSnapshot || "{}"); } catch (e) { /* as loadRunIndex */ }
+    const meta = {
+      status: RUN_STATUS.includes(f.RunStatus) ? f.RunStatus : "Draft",
+      sourceName: String(f.SourceFile || ""),
+      rowCount: num(f.RowCount),
+      rateCardSnapshot: snap.rateCard || null,
+      pricingFrozen: !!snap.frozen,
+      fundsSnapshot: snap.funds || [],
+      summary: (() => { try { return f.SummaryJson ? JSON.parse(f.SummaryJson) : null; } catch (e) { return null; } })()
+    };
+    const cur = state.runs[key];
+    if (!cur) {
+      state.runs[key] = { key, ...meta, createdAt: i.createdDateTime || "", rows: null, overrides: {}, adviserStatus: {}, loaded: false };
+      changed = true;
+      continue;
+    }
+    const was = JSON.stringify([cur.status, cur.sourceName, cur.rowCount, cur.rateCardSnapshot, cur.pricingFrozen, cur.fundsSnapshot]);
+    const now = JSON.stringify([meta.status, meta.sourceName, meta.rowCount, meta.rateCardSnapshot, meta.pricingFrozen, meta.fundsSnapshot]);
+    if (was === now) continue;
+    const replaced = cur.loaded && (meta.sourceName !== cur.sourceName || meta.rowCount !== cur.rowCount);
+    Object.assign(cur, meta);
+    if (replaced) {
+      cur.loaded = false;
+      if (key === state.runKey) await loadRun(key);
+    }
+    changed = true;
+  }
+  for (const key of Object.keys(state.runs)) {
+    if (!seen.has(key) && key !== state.runKey) { delete state.runs[key]; delete sp.runIds[key]; changed = true; }
+  }
+  return changed;
+}
+
+/* Other people's work on the open month, adviser by adviser. A row whose stamp
+   matches what this browser last saw or saved is left alone, so this browser's
+   own saves never bounce back as "changes". */
+async function refreshOverrides() {
+  const run = currentRun();
+  if (!run || !run.loaded) return false;
+  const key = run.key;
+  sp.overrideIds[key] = sp.overrideIds[key] || {};
+  sp.lastOverride[key] = sp.lastOverride[key] || {};
+  const mine = partitionOverrides(run);
+  let changed = false;
+  for (const i of await spItems("overrides")) {
+    const f = i.fields || {};
+    if (String(f.RunKey || "") !== key) continue;
+    const adviser = String(f.Adviser || "");
+    sp.overrideIds[key][adviser] = i.id;
+    let ov;
+    try { ov = JSON.parse(f.OverridesJson || "{}"); } catch (e) { continue; }
+    const st = adviserStatusFrom(f);
+    const stamp = overrideStamp(JSON.stringify(ov), st);
+    if (sp.lastOverride[key][adviser] === stamp) continue;
+    for (const k of Object.keys(mine.get(adviser) || {})) delete run.overrides[k];
+    Object.assign(run.overrides, ov);
+    run.adviserStatus[adviser] = st;
+    sp.lastOverride[key][adviser] = stamp;
+    changed = true;
+  }
+  return changed;
+}
+
+async function livePoll() {
+  if (live.busy) return;
+  if (live.renderPending && liveQuiet()) { live.renderPending = false; recalc(); render(); }
+  if (!liveQuiet()) return;
+  live.busy = true;
+  let changed = 0;
+  try {
+    for (const key of LIVE_LISTS) {
+      if (!sp.lists[key]) continue;
+      const stamp = await listStamp(key);
+      if (live.stamps[key] === stamp) continue;
+      /* Somebody started typing while this was asking — leave it for next time. */
+      if (!liveQuiet()) break;
+      live.stamps[key] = stamp;
+      if (await liveApply(key)) changed++;
+    }
+  } catch (e) {
+    console.warn("[live] skipped a refresh", e);       // offline or throttled — the next tick tries again
+  }
+  live.busy = false;
+  if (!changed) return;
+  if (liveQuiet()) {
+    recalc();
+    render();
+    state.saveState = "updated";
+    state.liveAt = new Date();
+    paintSaveState();
+  } else {
+    live.renderPending = true;
+  }
+}
+
+function startLiveUpdates() {
+  if (live.timer) return;
+  live.timer = setInterval(livePoll, LIVE_EVERY);
+  /* Coming back to the tab is the moment somebody expects to see the latest. */
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) livePoll(); });
 }
 
 /* =========================================================================
@@ -2468,6 +2796,11 @@ async function notifySubmitted(run, adviser) {
   const gone = (state.calc ? state.calc.removed : []).filter(m => m.adviser === adviser);
   const cur = ms.reduce((a, m) => a + (m.currentFee || 0), 0);
   const nw = ms.reduce((a, m) => a + (m.fee || 0), 0);
+  const edited = [], added = [];
+  for (const m of ms) {
+    for (const r of m.editedFunds || []) edited.push({ m, r });
+    for (const r of m.addedFundRows || []) added.push({ m, r });
+  }
   await sendNotifications([notifyRow({
     run: run.key, adviser, kind: "Completed", status: "Queued",
     to: mgrs.map(m => m.email).join(";"),
@@ -2485,6 +2818,18 @@ async function notifySubmitted(run, adviser) {
         ? gone.length + " client" + (gone.length === 1 ? "" : "s") + " removed from the review:\n" +
           gone.map(m => "- " + m.name + " (" + money(m.currentFee) + "): " +
             (m.removeNote || "no reason given")).join("\n") + "\n\n"
+        : "") +
+      /* Balances typed over Xplan's, and funds Xplan never had. Named, for the
+         same reason as removals: they move FUM without anything upstream knowing. */
+      (edited.length
+        ? edited.length + " balance" + (edited.length === 1 ? "" : "s") + " changed from Xplan:\n" +
+          edited.map(({ m, r }) => "- " + m.name + ", " + fundLabel(r) + ": " + money(Math.max(r.value, 0)) +
+            " → " + money(r.valueUsed) + " (" + (r.valueNote || "no reason given") + ")").join("\n") + "\n\n"
+        : "") +
+      (added.length
+        ? added.length + " fund" + (added.length === 1 ? "" : "s") + " added by hand:\n" +
+          added.map(({ m, r }) => "- " + m.name + ", " + (r.subfundName || "fund") + " " + money(r.valueUsed) +
+            (r.addReason ? " (" + r.addReason + ")" : "")).join("\n") + "\n\n"
         : "") +
       (chk.needsCheck ? "Needs a look: " + chk.summary : "Nothing flagged.")
   })]);
@@ -2655,7 +3000,8 @@ function paintSaveState() {
     pending: ["", "Unsaved changes"],
     saving:  ["", "Saving…"],
     saved:   ["ok", "Saved"],
-    error:   ["bad", "Not saved"]
+    error:   ["bad", "Not saved"],
+    updated: ["info", "Updated " + (state.liveAt ? state.liveAt.toLocaleTimeString("en-AU", { hour: "numeric", minute: "2-digit" }) : "")]
   };
   const m = map[state.saveState];
   el.hidden = !m;
@@ -2664,7 +3010,7 @@ function paintSaveState() {
   el.textContent = m[1];
   el.title = state.saveState === "error"
     ? "The last save failed: " + state.saveError + " — it will keep retrying, and your work is still on screen."
-    : "";
+    : state.saveState === "updated" ? "Brought in changes somebody else saved. Nothing of yours was touched." : "";
 }
 
 /* A dropped save must not leave silently. */
@@ -3635,7 +3981,8 @@ function calculate(run) {
         memberId: p.masterId, memberName: p.masterName,
         subfundName: a.name || "Added fund",
         vendor: a.vendor || "Added by adviser",
-        value: num(a.value), entityCat: "-"
+        value: num(a.value), entityCat: "-",
+        addReason: a.reason || "", addedBy: a.addedBy || ""
       });
     }
   }
@@ -3657,6 +4004,10 @@ function calculate(run) {
     const ov = overrides["row:" + r.key] || {};
     r.valueUsed = ov.value != null ? num(ov.value) : Math.max(r.value, 0);
     r.valueEdited = ov.value != null;
+    /* An adviser who corrects an Xplan balance has to say why, and the manager
+       is told — the Xplan figure itself is kept on the row for comparison. */
+    r.valueNote = r.valueEdited ? (ov.valueNote || "") : "";
+    r.valueBy = r.valueEdited ? (ov.valueBy || "") : "";
 
     /* N — recover the platform from the subfund name when Xplan says N/A.
        LOOKUP(2,1/ISNUMBER(SEARCH(...))) takes the LAST match, so do the same. */
@@ -3842,6 +4193,37 @@ function calculate(run) {
       m.rateCardFee = m.tierUpFee;
       m.rateCardBy = m.rateCardFee === m.rateCardFormula ? "formula"
                    : m.rateCardFee === m.currentFee ? "current" : "minimum";
+    }
+
+    /* December 2026: the review no longer starts from a tier's base fee. Every
+       review client is an existing client, so the fee is the minimum fee plus
+       entities plus the FUM surcharge, never below what they pay today — and
+       that fee decides the tier, rather than the tier deciding the fee. A
+       category missing from the card still prices; it just cannot say whether
+       the client has moved. Locked and sent months keep the figures they went
+       out with (the block above). */
+    m.pricing = pickRule ? "minimum" : "tier";
+    if (pickRule) {
+      const start = num(rc.absoluteMinimum);
+      m.priceLabel = "Minimum";
+      m.priceBase = start;
+      m.rateCardFormula = start + m.entityFee + m.surcharge;
+      m.rateCardFee = Math.max(m.rateCardFormula, m.currentFee, start);
+      m.rateCardBy = m.rateCardFee === m.rateCardFormula ? "formula"
+                   : m.rateCardFee === m.currentFee ? "current" : "minimum";
+      m.ownCardFee = m.rateCardFee;
+      m.repriced = false;
+      const t = tierFor(m.rateCardFee);
+      m.tierByFee = t ? t.name : null;
+      m.aboveTier = m.tierCeiling != null && m.rateCardFee > m.tierCeiling;
+      m.aboveTierBy = m.aboveTier ? m.rateCardFee - m.tierCeiling : null;
+      m.belowTier = !m.aboveTier && m.tierFloor != null && m.rateCardFee < m.tierFloor;
+      m.priceTier = (m.aboveTier || m.belowTier) && m.tierByFee ? m.tierByFee : lookup;
+      m.proposedTier = (m.aboveTier || m.belowTier) && m.tierByFee ? m.tierByFee
+                     : (base == null && m.tierByFee ? m.tierByFee : null);
+      m.tierMove = m.aboveTier ? "up" : m.belowTier ? "down" : m.proposedTier ? "set" : "";
+      m.tierUpFee = m.proposedTier ? m.rateCardFee : null;
+      m.tierUpBase = m.proposedTier ? start : null;
     }
 
     const ov = overrides["master:" + m.masterId] || {};
@@ -4107,6 +4489,32 @@ function calculate(run) {
         m.paymentShort = m.paymentGap >= 1;
       }
     }
+
+    /* A platform cap is about money drawn from the platform, so it is checked
+       against that and nothing else: the platform amount, the platform half of
+       a split, nothing for a direct debit, and the fund's share of the fee while
+       no source is picked. Settled here, after the payments, because the amount
+       drawn is not known until they are. */
+    m.overCapFunds = [];
+    for (const r of m.rows) {
+      r.overCap = false; r.overCapBy = null; r.platformDraw = null;
+      if (!r.included || r.capValue == null) continue;
+      const src = r.paymentSource || "";
+      r.platformDraw = src === PAY_DIRECT ? 0
+        : src === PAY_SPLIT ? num(r.payPlatform)
+        : src === PAY_PLATFORM ? num(r.paymentAmount)
+        : num(r.feeShare);
+      if (r.platformDraw > r.capValue + 0.5) {
+        r.overCap = true;
+        r.overCapBy = r.platformDraw - r.capValue;
+        m.overCapFunds.push(r);
+      }
+    }
+    m.overCap = m.overCapFunds.length > 0;
+    m.overCapBy = m.overCap ? m.overCapFunds.reduce((a, r) => a + r.overCapBy, 0) : null;
+    /* Balances changed by hand and funds added by hand — both reach the manager. */
+    m.editedFunds = m.rows.filter(r => r.valueEdited);
+    m.addedFundRows = m.rows.filter(r => r.manual);
     out.push(m);
   }
 
@@ -4124,7 +4532,7 @@ function calculate(run) {
   const catSeen = new Map();
   for (const m of out) {
     const key = m.category || "(blank)";
-    const e = catSeen.get(key) || { category: key, clients: 0, currentFees: 0, mappedTo: m.mappedTo, pricedVia: m.pricedVia, rate: m.baseFee };
+    const e = catSeen.get(key) || { category: key, clients: 0, currentFees: 0, mappedTo: m.mappedTo, pricedVia: m.pricedVia, rate: m.baseFee, tierFrom: m.tierFloor, pricing: m.pricing };
     e.clients++;
     e.currentFees += m.currentFee || 0;
     catSeen.set(key, e);
@@ -4326,7 +4734,8 @@ function trailWith(masterId, kind, text) {
   return trail.slice(-6);
 }
 
-const TRAIL_VERB = { comment: "commented", removed: "removed from the review", restored: "put back in the review" };
+const TRAIL_VERB = { comment: "commented", removed: "removed from the review", restored: "put back in the review",
+                     fundAdded: "added a fund", valueEdited: "changed a balance", valueReset: "put a balance back to Xplan" };
 
 /* The history under an expanded client. Reads as a list of things people did,
    because that is what somebody opening it wants to know. */
@@ -4518,6 +4927,7 @@ async function startSession() {
 
     state.authState = "ready";
     saveUi();
+    startLiveUpdates();
     /* A reminder email links straight to the tracker, so honour the fragment it
        arrives with rather than dropping the adviser on the dashboard. */
     if (location.hash === "#csa" && visibleViews().some(v => v.id === "csa")) state.view = "csa";
@@ -4822,7 +5232,7 @@ function viewRun() {
 
   html += '<div class="grid2">';
   html += '<div class="card"><div class="card-h"><h2>Category coverage</h2></div><div class="card-b">' +
-    '<table><thead><tr><th>Master category</th><th class="num">Clients</th><th class="num">Rate</th><th></th></tr></thead><tbody>' +
+    '<table><thead><tr><th>Master category</th><th class="num">Clients</th><th class="num">' + (c.masters.some(m => m.pricing === "minimum") ? "Tier from" : "Rate") + '</th><th></th></tr></thead><tbody>' +
     categoryCoverageRows(c) + "</tbody></table></div></div>";
 
   html += '<div class="card"><div class="card-h"><h2>By region</h2></div><div class="card-b">' +
@@ -4858,7 +5268,7 @@ function categoryCoverageRows(c) {
       (e.mappedTo ? ' <span class="pill info">&rarr; ' + esc(e.mappedTo) + "</span>" : "") +
       (c.ambiguous.includes(e) ? ' <span class="pill warn">confirm</span>' : "") +
     '</td><td class="num">' + e.clients + '</td><td class="num">' +
-    (e.rate == null ? '<span class="pill bad">not priced</span>' : money(e.rate)) + "</td><td>" +
+    (e.rate == null ? '<span class="pill bad">not on card</span>' : money(e.pricing === "minimum" && e.tierFrom != null ? e.tierFrom : e.rate)) + "</td><td>" +
     (e.rate == null && can("rateCardEdit") ? '<button class="btn ghost btn-sm no-print" data-addcat="' + esc(e.category) + '">Map</button>' : "") +
     "</td></tr>").join("");
 }
@@ -4908,6 +5318,7 @@ function viewReview() {
     regions.map(a => '<option value="' + esc(a) + '"' + (state.filterRegion === a ? " selected" : "") + ">" + esc(a) + "</option>").join("") + "</select></div>" +
     searchField() +
     '<div class="right no-print">' +
+    '<button class="btn ghost" id="btnExpandAll">Expand all</button>' +
     (locked ? "" : '<button class="btn ghost" id="btnAddClient">+ Add client</button>') +
     '<button class="btn ghost" id="btnPrint">Report / PDF</button>' +
     '<button class="btn ghost" id="btnCsv">Export CSV</button></div></div>';
@@ -4984,10 +5395,11 @@ function viewMyClients() {
       '<ol style="margin:0;padding-left:20px;color:var(--ink-2)">' +
       "<li>Expand each client and pick <strong>Include</strong> or <strong>Exclude</strong> on every account. An account counts for " +
       "nothing until it is picked, and stays highlighted until then.</li>" +
-      "<li>Check the total FUM looks right. If a subfund value is wrong, exclude it and note why in the comment.</li>" +
+      "<li>Check the total FUM looks right. If an account's balance is wrong, press <strong>Edit</strong> beside it, type the " +
+      "right figure and say why. The Xplan figure stays on screen and your regional manager is told.</li>" +
       "<li>Leave <strong>Adviser fee</strong> alone to accept the <strong>Proposed Fee</strong> (hover over it for the workings). " +
       "Type over it to set your own; clearing the box hands the client back to the Proposed Fee. An arrow under the category " +
-      "means the client is changing tier, and the Proposed Fee is already priced in the new one.</li>" +
+      "means the Proposed Fee has moved the client into another tier &mdash; update the category in Xplan once agreed.</li>" +
       "<li>To price fund by fund, pick <strong>Fixed fee</strong> or <strong>%</strong> on any individual fund. The client's fee then " +
       "becomes the sum of the funds &mdash; a fund percentage is charged on that fund's own balance &mdash; and any fund left unset " +
       "charges nothing. Click the picked one again to undo it.</li>" +
@@ -5006,6 +5418,7 @@ function viewMyClients() {
     " &rarr; new " + money(totNew) + "</div>" +
     searchField() +
     '<div class="right no-print">' +
+    '<button class="btn ghost" id="btnExpandAll">Expand all</button>' +
     (locked ? "" : '<button class="btn ghost" id="btnAddClient">+ Add client</button>') +
     '<button class="btn ghost" id="btnPrint">Report / PDF</button>' +
     '<button class="btn ghost" id="btnCsv">Export CSV</button>' +
@@ -5077,7 +5490,7 @@ function clientTable(list, locked) {
       (m.belowCurrent ? ' <span class="pill bad" title="Lower than the fee the client pays today">below current fee</span>' : "") +
       (m.overCap ? ' <span class="pill bad" title="' +
           esc(m.overCapFunds.map(r => (r.fund ? r.fund.name : "fund") + " allows " + money(r.capValue) +
-            ", drawing " + money(r.feeShare)).join(" · ")) + '">over platform cap' +
+            ", drawing " + money(r.platformDraw)).join(" · ")) + '">over platform cap' +
           (m.maxFee != null ? " &mdash; max " + money(Math.floor(m.maxFee))
             : " on " + m.overCapFunds.length + " fund" + (m.overCapFunds.length > 1 ? "s" : "")) + "</span>" : "") +
       (m.underMinBalance.length ? ' <span class="pill bad" title="' +
@@ -5089,7 +5502,8 @@ function clientTable(list, locked) {
           (m.houseSplitApplies ? "FUM under the minimum &mdash; " : "needs direct debit &mdash; ") +
           money(m.splitFunds.reduce((a, r) => a + r.shortfall, 0)) + " by direct debit</span>" : "") +
       (m.mode === "Variable" && m.unsetFunds ? ' <span class="pill warn">' + m.unsetFunds + " fund" + (m.unsetFunds > 1 ? "s" : "") + " unset</span>" : "");
-    html += "<tr>" +
+    const startAt = html.length;
+    html += (open ? '<tr class="grp grp-head">' : "<tr>") +
       '<td><button class="expand" data-exp="' + esc(m.masterId) + '">' + (open ? "&minus;" : "+") + "</button></td>" +
       /* Three lines, in the order somebody scans them: who, which record, how
          big. The ID gets a line of its own because it is what gets copied into
@@ -5145,7 +5559,8 @@ function clientTable(list, locked) {
              client's, so a fund row leaves it empty — an amount there read as
              if it had been typed into the comment. */
           "<td>" + (r.included ? '<div class="paybox">' + paySourcePills(r, locked) + splitPrompt(r) +
-            (varPay ? fundPayCell(r, locked) : "") + "</div>" : "") + "</td>" +
+            (varPay ? fundPayCell(r, locked) : "") +
+            (r.paymentSource === PAY_SPLIT && r.splitOverPlatform ? "" : capAlert(r, m, locked)) + "</div>" : "") + "</td>" +
           "<td></td>" +
           "</tr>";
       }
@@ -5161,6 +5576,11 @@ function clientTable(list, locked) {
           "</td></tr>";
       }
       html += trailPanel(m, span);
+      /* Every row of the block joins the box; the last one closes it. */
+      let chunk = html.slice(startAt).replace(/<tr class="acct/g, '<tr class="acct grp');
+      const lastRow = chunk.lastIndexOf('<tr class="acct grp');
+      if (lastRow >= 0) chunk = chunk.slice(0, lastRow) + '<tr class="acct grp grp-end' + chunk.slice(lastRow + 19);
+      html = html.slice(0, startAt) + chunk;
     }
   }
   html += "</tbody></table></div></div>";
@@ -5213,7 +5633,7 @@ function feeTypeLabel(m) {
    something it actually states. */
 function feeWorkings(m) {
   if (m.priceBase == null) return "";
-  const parts = [(m.priceTier || "Tier") + " " + money(m.priceBase)];
+  const parts = [(m.priceLabel || m.priceTier || "Tier") + " " + money(m.priceBase)];
   if (m.entityFee) parts.push("entities " + money(m.entityFee));
   if (m.surcharge) parts.push("FUM " + money(m.surcharge));
   const lines = [parts.join(" + ") + (parts.length > 1 ? " = " + money(m.rateCardFormula) : "")];
@@ -5233,15 +5653,18 @@ function proposedFeeCell(m) {
    carried them out of it — which is the tier the Proposed Fee is priced in. */
 function categoryCell(m, locked) {
   const own = m.mappedTo || m.category;
-  const arrow = m.tierMove === "up" ? "&uarr; " : "&darr; ";
+  const arrow = m.tierMove === "up" ? "&uarr; " : m.tierMove === "set" ? "&rarr; " : "&darr; ";
+  const why = m.tierMove === "up" ? "The Proposed Fee is past the top of " + own
+            : m.tierMove === "down" ? "The Proposed Fee is under the floor of " + own
+            : "The Proposed Fee sits in";
   return esc(m.category || "—") +
-    (m.mappedTo ? '<div class="small muted">prices as ' + esc(m.mappedTo) + "</div>" : "") +
+    (m.mappedTo ? '<div class="small muted">' + (m.pricing === "minimum" ? "tier " : "prices as ") + esc(m.mappedTo) + "</div>" : "") +
     (m.proposedTier ? '<div><span class="pill ' + (m.tierMove === "up" ? "warn" : "info") + ' tiermove" title="' +
-      esc((m.tierMove === "up" ? "Grown past the top of " : "Under the floor of ") + own +
-        ". Proposed: " + m.proposedTier + ". Update the category in Xplan once agreed.") + '">' +
+      esc(why + ". Proposed: " + m.proposedTier + ". Update the category in Xplan once agreed.") + '">' +
       arrow + esc(m.proposedTier) + "</span></div>" : "") +
-    (m.baseFee == null ? ' <span class="pill bad" title="This category has no price on the rate card. ' +
-      'It should have been set before the month opened — notify admin rather than pricing round it.">no rate</span>' : "");
+    (m.baseFee == null ? ' <span class="pill bad" title="This category is not on the rate card' +
+      (m.pricing === "minimum" ? ", so the tier cannot be checked. The fee is still priced." : ".") +
+      ' Notify admin.">no rate</span>' : "");
 }
 
 /* The sum behind the "above tier" fee, in the same words as the rate card
@@ -5249,7 +5672,7 @@ function categoryCell(m, locked) {
    sum that does not reach the figure. */
 function tierUpSum(m) {
   if (m.tierUpFee == null) return "";
-  const parts = [m.tierByFee + " " + money(m.tierUpBase)];
+  const parts = [(m.priceLabel || m.tierByFee) + " " + money(m.tierUpBase)];
   if (m.entityFee) parts.push("entities " + money(m.entityFee));
   if (m.surcharge) parts.push("FUM " + money(m.surcharge));
   const formula = m.tierUpBase + m.entityFee + m.surcharge;
@@ -5304,7 +5727,8 @@ function fundNameCell(r, locked) {
     esc(r.subfundName) + '"' + (locked ? " disabled" : "") + ">" +
     (locked ? "" : ' <button class="btn ghost icon-x" data-delfund="' + esc(r.uid) +
       '" title="Remove this fund" aria-label="Remove this fund">&times;</button>') +
-    ' <span class="pill info">added</span>';
+    ' <span class="pill info"' + (r.addedBy ? ' title="Added by ' + esc(r.addedBy) + '"' : "") + ">added</span>" +
+    (r.addReason ? '<div class="small muted" style="white-space:normal">Why: &ldquo;' + esc(r.addReason) + "&rdquo;</div>" : "");
 }
 
 /* What this platform allows on this account, and whether we are inside it. The
@@ -5321,21 +5745,35 @@ function fundCapNote(r, m, locked) {
   const basis = r.capBinding === "percentage"
     ? r.fund.capPct.toFixed(2) + "% of balance"
     : "flat" + (r.fund.capPct > 0 ? ", under the " + r.fund.capPct.toFixed(2) + "%" : "");
-  if (r.overCap) {
-    /* The fix only lives here when the fund carries its own fee. On a client
-       priced as a whole, one fund's cap is a limit on the client fee, so the
-       action belongs on the client line. */
-    out += '<div><span class="pill bad">over by ' + money(r.overCapBy) + " &mdash; max " + money(r.capValue) + "</span>" +
-      (locked || m.mode !== "Variable" ? "" :
-        ' <button class="btn ghost btn-sm" data-tocap="' + esc(r.key) + '">Bring to cap</button>') + "</div>";
-  } else {
-    out += '<div class="small muted">max ' + money(r.capValue) + " &middot; " + basis + "</div>";
-  }
+  /* The over-by alert sits with the payment, not here — it is about what comes
+     off the platform, and a fund paid by direct debit is never over. */
+  out += '<div class="small muted">platform max ' + money(r.capValue) + " &middot; " + basis + "</div>";
   return out;
 }
 
+/* Beside the payment box: the platform is being asked for more than it allows.
+   The fix only lives here when the fund carries its own fee. On a client priced
+   as a whole, one fund's cap is a limit on the client fee, so that action is on
+   the client line. */
+function capAlert(r, m, locked) {
+  if (!r.overCap) return "";
+  return '<div><span class="pill bad" title="' + esc(splitReason(r)) + '">platform over by ' + money(r.overCapBy) +
+    " &mdash; max " + money(r.capValue) + "</span>" +
+    (locked || m.mode !== "Variable" ? "" :
+      ' <button class="btn ghost btn-sm" data-tocap="' + esc(r.key) + '">Bring to cap</button>') + "</div>";
+}
+
 function fundValueCell(r, locked) {
-  if (!r.manual) return money(r.valueUsed) + (r.valueEdited ? ' <span class="pill info">edited</span>' : "");
+  if (!r.manual) {
+    return money(r.valueUsed) +
+      (r.valueEdited
+        ? ' <span class="pill warn" title="' + esc("Changed by " + (r.valueBy || "an adviser") +
+            (r.valueNote ? ": " + r.valueNote : "")) + '">edited</span>' +
+          '<div class="small muted">Xplan ' + money(Math.max(r.value, 0)) + "</div>" +
+          (r.valueNote ? '<div class="small muted" style="white-space:normal;max-width:180px">&ldquo;' + esc(r.valueNote) + "&rdquo;</div>" : "")
+        : "") +
+      (locked ? "" : '<div class="no-print"><button class="btn ghost btn-sm" data-editval="' + esc(r.key) + '">Edit</button></div>');
+  }
   return '<input type="number" step="1" class="w110 num" data-addf="' + esc(r.uid) + '" data-f="value" value="' +
     (r.value == null ? "" : Math.round(r.value)) + '"' + (locked ? " disabled" : "") + ">";
 }
@@ -5353,7 +5791,9 @@ function fundFeeCell(r, m, locked) {
   if (r.feeMode === "Percentage") return '<span class="mono small">' + money(r.fundFee) + "</span>";
   if (r.feeMode === "Fixed Fee") {
     return '<input type="number" step="1" class="w110 num" data-ro="' + esc(r.key) + '" data-f="fee" value="' +
-      (r.fundFee == null ? "" : Math.round(r.fundFee)) + '"' + (locked ? " disabled" : "") + ">";
+      (r.fundFee == null ? "" : Math.round(r.fundFee)) + '"' + (locked ? " disabled" : "") + ">" +
+      (r.fundFee != null && r.valueUsed > 0
+        ? '<div class="small muted"><strong>' + (r.fundFee / r.valueUsed * 100).toFixed(2) + "%</strong> of this fund</div>" : "");
   }
   return '<span class="pill warn" title="This fund charges nothing until a fee type is chosen">not set</span>';
 }
@@ -5368,7 +5808,7 @@ function fundPctCell(r, locked) {
 /* Said next to the dropdown rather than in the amount column, because it is the
    reason to change the dropdown. */
 function splitPrompt(r) {
-  if (!r.needsSplit || r.paymentSource === PAY_SPLIT) return "";
+  if (!r.needsSplit || r.overCap || r.paymentSource === PAY_SPLIT || r.paymentSource === PAY_DIRECT) return "";
   return '<div><span class="pill bad" title="' + esc(splitReason(r)) + '">' +
     money(r.shortfall) + " can&rsquo;t come off the platform</span>" +
     '<div class="small muted">' + esc(r.limitedBy) + "</div></div>";
@@ -5430,7 +5870,8 @@ function feeCell(m, locked) {
   return '<input type="number" step="1" class="w110 num" data-mo="' + esc(m.masterId) + '" data-f="fee" value="' +
     (m.fee == null ? "" : Math.round(m.fee)) + '"' + (disabled ? " disabled" : "") + ">" +
     (m.mode === "Percentage" ? '<div class="small muted">from the %</div>'
-      : m.feeEdited ? '<div class="small muted">adjusted</div>'
+      : m.feeEdited ? '<div class="small muted">adjusted' +
+        (m.pctOfFum != null ? " &middot; <strong>" + (m.pctOfFum * 100).toFixed(2) + "%</strong> of FUM" : "") + "</div>"
       /* Categories are priced before a month opens, so an adviser meeting this
          means it was missed. Pricing round it closes the client and hides the
          gap, so it asks them to report it instead — but the box stays editable,
@@ -5549,16 +5990,17 @@ function viewExceptions() {
 
     { key: "abovetier", tone: "warn", count: aboveTier.length, note: "clients",
       tile: "Changing tier", title: "Clients changing tier",
-      sub: "Entities and FUM have carried these clients out of the tier they are in. Their Proposed Fee is priced in the new tier.",
+      sub: "Their Proposed Fee sits in a different tier from the one they are in.",
       body: () => aboveTier.length
         ? '<table><thead><tr><th>Master client</th><th>Adviser</th><th>Current category</th>' +
-          '<th>Proposed category</th><th class="num">Fee in current tier</th><th class="num">Proposed Fee</th></tr></thead><tbody>' +
+          '<th>Proposed category</th>' + (aboveTier.some(m => m.repriced) ? '<th class="num">Fee in current tier</th>' : "") +
+          '<th class="num">Proposed Fee</th></tr></thead><tbody>' +
           aboveTier.map(m => "<tr><td>" + esc(m.name) + '<div class="small muted mono">' + esc(m.masterId) + "</div></td>" +
             "<td>" + esc(m.adviser) + "</td>" +
             "<td>" + esc(m.mappedTo || m.category || "—") +
               (m.mappedTo ? '<div class="small muted">mapped from ' + esc(m.category) + "</div>" : "") + "</td>" +
-            "<td><strong>" + (m.tierMove === "up" ? "&uarr; " : "&darr; ") + esc(m.proposedTier) + "</strong></td>" +
-            '<td class="num">' + money(m.ownCardFee) + "</td>" +
+            "<td><strong>" + (m.tierMove === "up" ? "&uarr; " : m.tierMove === "set" ? "&rarr; " : "&darr; ") + esc(m.proposedTier) + "</strong></td>" +
+            (aboveTier.some(x => x.repriced) ? '<td class="num">' + money(m.ownCardFee) + "</td>" : "") +
             '<td class="num"><strong>' + money(m.tierUpFee) + "</strong>" +
               '<div class="small muted">' + esc(tierUpSum(m)) + "</div></td>" +
             "</tr>").join("") + "</tbody></table>" +
@@ -5625,7 +6067,7 @@ function viewExceptions() {
             "<td>" + esc(r.fund ? r.fund.name : "—") +
               '<div class="small muted">' + (r.capBinding === "percentage" ? r.fund.capPct.toFixed(2) + "% of balance" : "flat cap") + "</div></td>" +
             "<td>" + esc(m.adviser) + '</td><td class="num">' + money(r.valueUsed) +
-            '</td><td class="num">' + money(r.feeShare) + '</td><td class="num">' + money(r.capValue) +
+            '</td><td class="num">' + money(r.platformDraw) + '</td><td class="num">' + money(r.capValue) +
             '</td><td class="num">' + money(r.overCapBy) + "</td></tr>").join("") + "</tbody></table>"
         : none("Every account is inside its platform's cap.") },
 
@@ -5813,14 +6255,16 @@ function attentionFor(ms, removed) {
   const below = ms.filter(m => m.belowCurrent).length;
   const gone = (removed || []).length;
   const tier = ms.filter(m => m.proposedTier).length;
+  const edited = ms.reduce((a, m) => a + (m.editedFunds || []).length, 0);
   if (gone) parts.push({ label: gone + " removed", cls: "bad" });
+  if (edited) parts.push({ label: edited + (edited === 1 ? " balance edited" : " balances edited"), cls: "warn" });
   /* Singular reads badly in an email, and this line goes in one. */
   if (tier) parts.push({ label: tier + (tier === 1 ? " changes tier" : " change tier"), cls: "warn" });
   if (bandBelow) parts.push({ label: bandBelow + " below Proposed Fee", cls: "warn" });
   if (bandAbove) parts.push({ label: bandAbove + " above Proposed Fee", cls: "warn" });
   if (platform) parts.push({ label: platform + " platform issue" + (platform > 1 ? "s" : ""), cls: "bad" });
   if (below) parts.push({ label: below + " below current fee", cls: "bad" });
-  return { parts, total: gone + tier + band + platform + below };
+  return { parts, total: gone + edited + tier + band + platform + below };
 }
 
 /* The adviser's book, inline. Read-only on purpose: this screen is for deciding
@@ -5836,7 +6280,7 @@ function approvalDetail(adviser, ms) {
     const flags = reportFlags(m);
     h += "<tr><td><strong>" + esc(m.name) + '</strong><div class="small muted mono">Xplan ' + esc(m.masterId) + "</div></td>" +
       "<td>" + esc(m.category || "—") +
-        (m.proposedTier ? '<div class="small"><strong>' + (m.tierMove === "up" ? "&uarr; " : "&darr; ") +
+        (m.proposedTier ? '<div class="small"><strong>' + (m.tierMove === "up" ? "&uarr; " : m.tierMove === "set" ? "&rarr; " : "&darr; ") +
           esc(m.proposedTier) + "</strong></div>" : "") + '</td><td class="num">' + money(m.totalFum) + "</td>" +
       '<td class="num">' + money(m.currentFee) + '</td><td class="num">' + money(m.fee) +
       '</td><td class="num">' + signed(m.variance) + "</td>" +
@@ -5846,6 +6290,15 @@ function approvalDetail(adviser, ms) {
         : '<span class="small muted">&mdash;</span>') + "</td></tr>";
     if (m.comment) {
       h += '<tr><td colspan="8" class="small muted" style="padding-top:0"><strong>Note:</strong> ' + esc(m.comment) + "</td></tr>";
+    }
+    for (const r of m.editedFunds || []) {
+      h += '<tr><td colspan="8" class="small muted" style="padding-top:0"><strong>Balance edited:</strong> ' + esc(fundLabel(r)) +
+        " " + money(Math.max(r.value, 0)) + " &rarr; " + money(r.valueUsed) +
+        (r.valueNote ? " &mdash; &ldquo;" + esc(r.valueNote) + "&rdquo;" : "") + "</td></tr>";
+    }
+    for (const r of m.addedFundRows || []) {
+      h += '<tr><td colspan="8" class="small muted" style="padding-top:0"><strong>Fund added:</strong> ' + esc(r.subfundName) +
+        " " + money(r.valueUsed) + (r.addReason ? " &mdash; &ldquo;" + esc(r.addReason) + "&rdquo;" : "") + "</td></tr>";
     }
   }
   h += "</tbody></table></td></tr>";
@@ -5900,12 +6353,26 @@ const PRICE_SECTIONS = [
   { id: "hourly", label: "Fee for service", group: "Hourly"  }
 ];
 
+/* The calculator's existing-client minimum IS the review's minimum fee — one
+   figure, set once on Rules. The first "once" line of the Ongoing (CSA) section
+   is the one it stands for (Individual & Partner). Null while no minimum is set,
+   so the line's own price applies until somebody sets one. */
+function linkedMinIndex(p) {
+  return (p.items || []).findIndex(it => it.section === "csa" && it.kind === "min");
+}
+function linkedMinimum() {
+  const v = num((state.rateCard || {}).absoluteMinimum);
+  return v > 0 ? v : null;
+}
+
 function priceAdvice() {
   const p = pricing();
   const ct = pricingInputs.clientType;
+  const linkAt = linkedMinIndex(p), linkMin = linkedMinimum();
   const items = (p.items || []).map((it, i) => {
     /* A specialist service can carry one price for both client types. */
-    const raw = (ct === "NEW" || (it.section === ANCILLARY && it.same)) ? it.newPrice : it.existingPrice;
+    let raw = (ct === "NEW" || (it.section === ANCILLARY && it.same)) ? it.newPrice : it.existingPrice;
+    if (ct !== "NEW" && i === linkAt && linkMin != null) raw = linkMin;
     let price = (raw === null || raw === undefined || raw === "") ? null : num(raw);
     const std = price;
     /* Inside a guide range the adviser may type their own fee, and it is held
@@ -5934,45 +6401,21 @@ function priceAdvice() {
   const fum = num(pricingInputs.fum);
   const fumFee = ladder.length ? surchargeFor(fum, ladder) : 0;
 
-  /* The service package follows the client's FUM: the Nth band of their FUM
-     ladder is the Nth package, lowest first — so an existing client with
-     $532,009 sits in the second band ($300k–$1m) and is Essential. The ladder
-     is the client type's own, so the same balance can be a different package
-     for a new client and an existing one, exactly as the bands differ.
-
-     Each package's `from` is its FEE — the least its ongoing fee can be. It
-     used to be the ongoing-fee threshold that chose the package (the original
-     sheet did that too), which left an Essential client priced at the $3,600
-     minimum. The figures were already the fees, so no data had to move.
-
-     With no ladder for the client type there are no bands to read, and it
-     falls back to choosing by fee as before rather than guessing. */
+  /* December 2026: there is no package fee. The ongoing fee is the minimum
+     line — $3,600 for an existing client, $5,500 for a new one — plus anything
+     else on the CSA lines, plus the FUM ladder. That fee then decides the
+     package: the highest package whose `from` it reaches, one set of thresholds
+     for new and existing alike. A fee under every threshold is still the first
+     package. (Before this, the FUM band picked the package and its fee replaced
+     the minimum, which charged an existing client $5,500 + FUM.) */
   const packs = [...(p.packages || [])].sort((a, b) => num(a.from) - num(b.from));
   let pack = null, packBand = null;
-  if (packs.length && ladder.length) {
-    /* Strictly above: the ladder reads "FUM above", the sheet's first band is
-       "$0 to $300K inclusive", and the FUM fee itself only starts on the dollar
-       past the edge — so $300,000 exactly is still the first package. */
-    let band = 0;
-    ladder.forEach((b, n) => { if (n === 0 || fum > b.from) band = n; });
-    pack = packs[Math.min(band, packs.length - 1)];
-    packBand = { from: ladder[band].from, to: band + 1 < ladder.length ? ladder[band + 1].from : null };
-  }
-
-  /* The package fee stands in for the Individual & Partner minimum when it is
-     the larger — Essential's $5,500 replaces an existing client's $3,600.
-     Additional people, trusts, SMSFs and the FUM fee still add on top, the same
-     shape as the review's tier base fee. A new client's minimum already
-     matches Essential, so nothing changes for them there. */
   const minLines = items.filter(i => i.section === "csa" && i.kind === "min" && !i.na && !i.suppressed);
   const minTotal = minLines.reduce((a, i) => a + i.amount, 0);
-  const packFee = pack ? num(pack.from) : 0;
-  const packLift = !!pack && packFee > minTotal;
-  if (packLift) for (const i of minLines) { i.replaced = true; i.amount = 0; }
-  const packAmount = packLift ? packFee : 0;
+  const packFee = 0, packLift = false, packAmount = 0;
 
   const sum = s => items.filter(i => i.section === s).reduce((a, i) => a + i.amount, 0);
-  const soa = sum("soa"), impl = sum("impl"), csa = sum("csa") + packAmount, hourly = sum("hourly");
+  const soa = sum("soa"), impl = sum("impl"), csa = sum("csa"), hourly = sum("hourly");
 
   /* Specialist services are priced on their own tab per area, never in the
      advice totals. Each area totals one-off and yearly money separately. */
@@ -5981,9 +6424,11 @@ function priceAdvice() {
   const ongoing = csa + fumFee;
   const upfront = soa + impl;
 
-  /* No ladder, so no bands: choose by ongoing fee, as the sheet did. */
-  if (!pack && packs.length && !ladder.length) {
+  if (packs.length) {
+    pack = packs[0];
     for (const k of packs) if (ongoing >= num(k.from)) pack = k;
+    const at = packs.indexOf(pack);
+    packBand = { from: num(pack.from), to: at + 1 < packs.length ? num(packs[at + 1].from) : null };
   }
 
   /* Centrelink admin sits outside the agreement and is invoiced or direct
@@ -6395,43 +6840,30 @@ const lineAmount = it => it.na ? null
   : it.kind === "min" ? (it.suppressed || it.replaced ? null : it.amount)
   : (it.qty > 0 ? it.amount : null);
 const amt = v => v === null ? "&mdash;" : money(v);
-/* The FUM band a package covers for one client type, read off that type's
-   ladder by the package's position — the same pairing priceAdvice() uses. */
-function packageBandText(p, pack, ct) {
+/* The ongoing fees a package covers — from its own figure up to the next
+   package's. The first package also takes everything below it. */
+function packageBandText(p, pack) {
   const packs = [...(p.packages || [])].sort((a, b) => num(a.from) - num(b.from));
-  const ladder = [...(((p.ladders || {})[ct]) || [])].map(b => num(b.from)).sort((a, b) => a - b);
-  if (!ladder.length) return "no bands — by fee";
   const pos = packs.indexOf(pack);
   if (pos < 0) return "";
-  if (pos >= ladder.length) return "never reached";
-  const from = ladder[pos], to = pos + 1 < ladder.length ? ladder[pos + 1] : null;
-  /* The top package also takes every band beyond the last package. */
-  const open = to == null || pos === packs.length - 1;
-  return open ? shortMoney(from) + " and above" : (from ? shortMoney(from) : "$0") + " – " + shortMoney(to);
+  const from = num(pack.from), to = pos + 1 < packs.length ? num(packs[pos + 1].from) : null;
+  if (to == null) return "ongoing fee " + money(from) + " and above";
+  return "ongoing fee " + (pos === 0 ? "under " + money(to) : money(from) + " – " + money(to));
 }
 
-/* Packages and bands pair off by position, so a different count of each means
-   some band has no package of its own, or some package can never be reached. */
-function packBandMismatch(p) {
-  const n = (p.packages || []).length;
-  const off = ["NEW", "EXISTING"].filter(ct => ((p.ladders || {})[ct] || []).length && ((p.ladders || {})[ct] || []).length !== n);
-  return off.length ? n + " packages, but " + off.map(ct => ((p.ladders || {})[ct] || []).length + " " + ct + " bands").join(" and ") : "";
-}
-
-/* Under the Service package card: which FUM band put them there, and what the
-   package costs at least — the two things that explain the ongoing figure. */
+/* Under the Service package card: the ongoing fee range that put them there. */
 function packCardNote(a) {
-  if (!a.pack) return "set by FUM";
-  const band = packBandLabel(a);
-  const fee = num(a.pack.from) > 0 ? "from " + money(num(a.pack.from)) : "";
-  return [band, fee].filter(Boolean).join(" · ") || "set by the ongoing fee";
+  if (!a.pack) return "set by the ongoing fee";
+  return packBandLabel(a) || "set by the ongoing fee";
 }
 
-/* "FUM $300k–$1m" — the band that put the client in their package. */
+/* "Ongoing $5.5k–$9k" — the fee range that put the client in their package. */
 function packBandLabel(a) {
   if (!a.packBand) return "";
   const b = a.packBand;
-  return "FUM " + (b.to == null ? shortMoney(b.from) + "+" : (b.from ? shortMoney(b.from) : "$0") + "–" + shortMoney(b.to));
+  const first = a.packs && a.packs[0] === a.pack;
+  return "Ongoing " + (b.to == null ? money(b.from) + "+"
+    : first ? "under " + money(b.to) : money(b.from) + "–" + money(b.to));
 }
 
 /* What a "once" line says where a quantity would be: it applies, an
@@ -7207,13 +7639,12 @@ function reviewSections(ro) {
       meta: rc.categories.length + (rc.categories.length === 1 ? " tier" : " tiers") +
         (bandCount && bandCount !== rc.categories.length ? " · " + bandCount + " bands" : ""),
       warn: !rc.categories.length ? "none set"
-          : unpriced ? unpriced + " with no lower limit"
-          : noFee ? noFee + " with no base fee" : "",
+          : unpriced ? unpriced + " with no lower limit" : "",
       actions: ro ? "" : '<div class="no-print" style="margin-bottom:12px"><button class="btn ghost btn-sm" id="btnAddCat">Add category</button></div>',
       body: () => {
         const bands = categoryBands(rc);
         return '<div class="tbl-scroll"><table><thead><tr><th>Category</th>' +
-          '<th class="num">From</th><th class="num">To</th><th class="num">Base fee</th><th>Covers</th>' +
+          '<th class="num">From</th><th class="num">To</th><th>Covers</th>' +
           (ro ? "" : '<th class="no-print"></th>') + "</tr></thead><tbody>" +
           bands.map(b =>
             '<tr><td><input type="text" class="grow-x" data-rc="cat" data-i="' + b.i + '" data-f="name" value="' +
@@ -7223,12 +7654,8 @@ function reviewSections(ro) {
             /* Derived, so it is shown rather than typed — two typed limits can
                disagree and leave a client in the gap between two tiers. */
             '<td class="num mono">' + (b.to == null ? "&mdash;" : money(b.to)) + "</td>" +
-            /* The fee is separate from the band. Empty until somebody sets it,
-               and says what it is pricing from in the meantime rather than
-               leaving a blank box that looks like $0. */
-            '<td class="num"><input type="number" class="w110 num" data-rc="cat" data-i="' + b.i +
-              '" data-f="fee" value="' + (tierFeeSet(b.c) ? num(b.c.fee) : "") + '" placeholder="not set"' + ro + ">" +
-              (tierFeeSet(b.c) ? "" : '<div class="small muted">using ' + money(num(b.c.annual)) + "</div>") + "</td>" +
+            /* No base fee column since December 2026: every client starts from
+               the minimum fee, and the band only names the tier the fee lands in. */
             '<td class="small muted">' + esc(bandLabel(b)) +
               (b.sharedWith ? "<div>shares this band with " + b.sharedWith + " other" +
                 (b.sharedWith > 1 ? "s" : "") + "</div>" : "") + "</td>" +
@@ -7243,11 +7670,11 @@ function reviewSections(ro) {
           "<code>Private Wealth</code> at 22,000 are three names for the same tier. That is what the " +
           "<strong>Category mapping</strong> section is for if you would rather keep one row per tier and point the " +
           "Xplan codes at it." +
-          "<br><br><strong>The band and the fee are separate.</strong> <em>From</em> and <em>To</em> decide which tier a " +
-          "fee belongs in &mdash; it is what the <em>above tier</em> flag checks against. <em>Base fee</em> is what a " +
-          "client in that tier starts at, before entities and the FUM surcharge are added. A tier with no base fee " +
-          "set prices from its lower limit, as it did before the two were split." +
-          "<br><br><strong>Changing a fee reprices any month that is still open</strong>, the moment it saves. Locked " +
+          "<br><br><strong>The tier follows the fee.</strong> Every client is priced the same way &mdash; the " +
+          "<strong>minimum fee</strong> (see Rules) plus entities plus the FUM surcharge, never below what they pay today. " +
+          "<em>From</em> and <em>To</em> then say which tier that fee sits in. A fee outside the client's current tier " +
+          "shows as a tier change." +
+          "<br><br><strong>Changing a limit takes effect in any month that is still open</strong>, the moment it saves. Locked " +
           "months keep the pricing they were approved with.</div>";
       } },
 
@@ -7308,8 +7735,9 @@ function reviewSections(ro) {
         '<div class="field"><label>Minimum fee</label><input type="number" data-rc="scalar" data-f="absoluteMinimum" value="' + rc.absoluteMinimum + '"' + ro + "></div>" +
         '<div class="spacer"></div><div class="field"><label>FUM % minimum (% of FUM, 0 to turn off)</label>' +
         '<input type="number" step="0.01" data-rc="scalar" data-f="maxDrawPct" value="' + rc.maxDrawPct + '"' + ro + "></div>" +
-        '<div class="spacer"></div><div class="small muted">A client\'s fee never falls below what they pay today &mdash; the rate card ' +
-        "fee is the higher of (category + entities + surcharge), the current fee, and the <strong>minimum fee</strong>." +
+        '<div class="spacer"></div><div class="small muted">The <strong>minimum fee</strong> is where every review client starts: ' +
+        "the Proposed Fee is the minimum fee + entities + FUM surcharge, and never below what the client pays today. " +
+        "The calculator uses it as the starting fee for an existing client." +
         (rc.maxDrawPct > 0 && rc.absoluteMinimum > 0
           ? "<br><br>Where <strong>" + rc.maxDrawPct + "%</strong> of a client's FUM comes to less than that " +
             money(rc.absoluteMinimum) + ", only the " + rc.maxDrawPct + "% is drawn from the platform and the rest is direct " +
@@ -7567,6 +7995,7 @@ function pricingSections(ro) {
       meta: items.length + " line" + (items.length === 1 ? "" : "s"),
       body: () => {
         let html = "";
+        const linkAt = linkedMinIndex(p), linkMin = linkedMinimum();
         for (const sec of PRICE_SECTIONS) {
           const rows = items.map((it, i) => ({ it, i })).filter(x => x.it.section === sec.id);
           html += '<h3 style="font-size:.86rem;margin:16px 0 8px;color:var(--ink-2);letter-spacing:.06em;text-transform:uppercase">' +
@@ -7584,8 +8013,13 @@ function pricingSections(ro) {
                     KIND_LABEL[k] + "</option>").join("") + "</select></td>" +
                 '<td class="num"><input type="number" class="w110 num" data-pe="item" data-i="' + i +
                   '" data-f="newPrice" value="' + priceBox(it.newPrice) + '" placeholder="n/a"' + ro + "></td>" +
-                '<td class="num"><input type="number" class="w110 num" data-pe="item" data-i="' + i +
-                  '" data-f="existingPrice" value="' + priceBox(it.existingPrice) + '" placeholder="n/a"' + ro + "></td>" +
+                /* Linked to Rules → Minimum fee: shown, not typed, so the two
+                   can never disagree. */
+                (i === linkAt && linkMin != null
+                  ? '<td class="num"><span class="mono">' + money(linkMin) + '</span>' +
+                    '<div class="small muted">from Rules &rarr; Minimum fee</div></td>'
+                  : '<td class="num"><input type="number" class="w110 num" data-pe="item" data-i="' + i +
+                    '" data-f="existingPrice" value="' + priceBox(it.existingPrice) + '" placeholder="n/a"' + ro + "></td>") +
                 '<td><input type="checkbox" data-pe="itemBool" data-i="' + i + '" data-f="suppressesMin"' +
                   (it.suppressesMin ? " checked" : "") + ro + "></td>" +
                 del("item", i) + "</tr>").join("") + "</tbody></table></div>"
@@ -7648,13 +8082,13 @@ function pricingSections(ro) {
       } },
 
     { key: "p-packages", title: "Service packages",
-      sub: "The tiers, the FUM band each covers, and the Centrelink administration fee each carries",
+      sub: "The tiers, the ongoing fee that places a client in each, and the Centrelink administration fee each carries",
       meta: (p.packages || []).length + " package" + ((p.packages || []).length === 1 ? "" : "s"),
-      warn: !(p.packages || []).length ? "none set" : packBandMismatch(p),
+      warn: !(p.packages || []).length ? "none set" : "",
       actions: addBtn('data-peadd="pack"', "Add package"),
       body: () =>
-        '<div class="tbl-scroll"><table><thead><tr><th>Package</th><th class="num">Package fee</th>' +
-        "<th>FUM — new</th><th>FUM — existing</th>" +
+        '<div class="tbl-scroll"><table><thead><tr><th>Package</th><th class="num">Ongoing fee from</th>' +
+        "<th>Covers</th>" +
         '<th class="num">Centrelink admin</th><th class="num">Means tested</th>' + (ro ? "" : '<th class="no-print"></th>') +
         "</tr></thead><tbody>" +
         (p.packages || []).map((k, i) =>
@@ -7662,28 +8096,21 @@ function pricingSections(ro) {
             esc(k.name || "") + '"' + ro + "></td>" +
           '<td class="num"><input type="number" class="w110 num" data-pe="pack" data-i="' + i + '" data-f="from" value="' +
             num(k.from) + '"' + ro + "></td>" +
-          /* Shown, not typed: the band comes from the FUM ladders above, by
-             position, so there is one place a band is set and it cannot drift
-             from the package it decides. */
-          '<td class="small muted">' + esc(packageBandText(p, k, "NEW")) + "</td>" +
-          '<td class="small muted">' + esc(packageBandText(p, k, "EXISTING")) + "</td>" +
+          '<td class="small muted">' + esc(packageBandText(p, k)) + "</td>" +
           '<td class="num"><input type="number" class="w110 num" data-pe="pack" data-i="' + i + '" data-f="cas" value="' +
             num(k.cas) + '"' + ro + "></td>" +
           '<td class="num"><input type="number" class="w110 num" data-pe="pack" data-i="' + i + '" data-f="mtf" value="' +
             num(k.mtf) + '"' + ro + "></td>" + del("pack", i) + "</tr>").join("") +
-        '<tr><td class="muted">No agreement</td><td class="num muted">&mdash;</td><td></td><td></td>' +
+        '<tr><td class="muted">No agreement</td><td class="num muted">&mdash;</td><td></td>' +
         '<td class="num"><input type="number" class="w110 num" data-pe="noCsa" data-f="cas" value="' +
           num((p.noCsa || {}).cas) + '"' + ro + "></td>" +
         '<td class="num"><input type="number" class="w110 num" data-pe="noCsa" data-f="mtf" value="' +
           num((p.noCsa || {}).mtf) + '"' + ro + "></td>" + (ro ? "" : "<td></td>") + "</tr>" +
         "</tbody></table></div>" +
-        '<div class="spacer"></div><div class="small muted"><strong>The package follows the client\'s FUM.</strong> The packages ' +
-        "line up with the <strong>FUM ladders</strong> above in order, lowest fee first: the first band is the first package, the " +
-        "second band the second, and so on &mdash; using the new or existing ladder to match the client. To move where a package " +
-        "starts, move the band." +
-        "<br><br><strong>Package fee</strong> is the least the ongoing fee can be in that package. It replaces the Individual &amp; " +
-        "Partner minimum when it is higher; additional people, entities and the FUM fee still add on top. A package fee of " +
-        "0 leaves the minimum as it is." +
+        '<div class="spacer"></div><div class="small muted"><strong>The package follows the ongoing fee.</strong> There is no ' +
+        "package fee: the ongoing fee is the minimum (existing or new) plus any additional people or entities plus the FUM fee, " +
+        "and the package is the highest one whose <strong>Ongoing fee from</strong> that fee reaches. The same figures apply to " +
+        "new and existing clients. A fee under every figure is the first package." +
         "<br><br>The two Centrelink columns are that package's administration fee &mdash; the second applies when the client " +
         "needs quarterly means-tested updates. Neither is part of the Client Service Agreement.</div>" },
 
@@ -8140,7 +8567,58 @@ function viewSettings() {
     "</div></div></div>";
 
   html += "</div>";
+
+  /* Settings is Admin-only, so this is too. Filled in after the screen draws —
+     it is a read of its own and the rest of Settings should not wait for it. */
+  html += '<div class="spacer"></div><div class="card"><div class="card-h"><h2>Audit trail</h2>' +
+    '<div class="sub">Every saved change to the rate card, pricing, funds and People &mdash; who, when, and what it was before</div>' +
+    '<div class="right no-print"><button class="btn ghost btn-sm" id="btnAuditRefresh">Refresh</button></div></div>' +
+    '<div class="card-b" id="auditBox"><div class="muted">Loading&hellip;</div></div></div>';
   return html;
+}
+
+/* The newest 200 changes, newest first. Kept for a minute so the live refresh
+   redrawing Settings does not re-read the list every time. */
+async function fillAudit(force) {
+  const box = $("#auditBox");
+  if (!box) return;
+  if (!sp.lists.audit) {
+    box.innerHTML = '<div class="muted">The <strong>' + esc(LIST_TITLES.audit) + "</strong> list is not on the site yet, " +
+      "so changes are not being recorded. Create it as set out in the build guide, then reload.</div>";
+    return;
+  }
+  if (force || !audit.cache || Date.now() - audit.cache.at > 60000) {
+    try {
+      const items = await spItems("audit");
+      items.sort((a, b) => String(b.createdDateTime || "").localeCompare(String(a.createdDateTime || "")));
+      audit.cache = { at: Date.now(), items: items.slice(0, 200) };
+    } catch (e) {
+      box.innerHTML = '<div class="banner bad">Could not read the audit trail. ' + esc((e && e.message) || String(e)) + "</div>";
+      return;
+    }
+  }
+  const box2 = $("#auditBox");
+  if (!box2) return;
+  const items = audit.cache.items;
+  if (!items.length) { box2.innerHTML = '<div class="muted">Nothing recorded yet.</div>'; return; }
+  const when = iso => {
+    const d = new Date(iso);
+    return isNaN(d) ? "" : d.toLocaleDateString("en-AU", { day: "numeric", month: "short", year: "numeric" }) +
+      " " + d.toLocaleTimeString("en-AU", { hour: "numeric", minute: "2-digit" });
+  };
+  box2.innerHTML = '<div class="tbl-scroll"><table><thead><tr><th>When</th><th>Who</th><th>Area</th><th>Change</th></tr></thead><tbody>' +
+    items.map(i => {
+      const f = i.fields || {};
+      const lines = String(f.Details || "").split("\n").filter(Boolean);
+      return '<tr><td class="small" style="white-space:nowrap">' + esc(when(i.createdDateTime)) + "</td>" +
+        '<td class="small">' + esc(f.ChangedBy || "") + "</td>" +
+        '<td class="small">' + esc(f.Area || "") + "</td>" +
+        '<td class="small">' + (lines.length > 1
+          ? "<details><summary>" + esc(lines.length + " changes") + "</summary>" +
+            lines.map(l => '<div class="mono">' + esc(l) + "</div>").join("") + "</details>"
+          : '<span class="mono">' + esc(lines[0] || f.Title || "") + "</span>") + "</td></tr>";
+    }).join("") + "</tbody></table></div>" +
+    (items.length === 200 ? '<div class="small muted" style="margin-top:8px">The newest 200 changes. Older ones are in the list itself.</div>' : "");
 }
 
 /* The confirmation says exactly what goes — counted first — and asks for the
@@ -8352,9 +8830,23 @@ function wire() {
   document.querySelectorAll("[data-pick]").forEach(el =>
     el.addEventListener("click", () => {
       const key = el.dataset.pick, f = el.dataset.f, v = el.dataset.v;
-      const wasVariable = (state.calc.masters.find(m =>
-        m.rows.some(r => r.key === key)) || {}).mode === "Variable";
-      setOverride("row", key, { [f]: v });
+      const owner = state.calc.masters.find(m => m.rows.some(r => r.key === key)) || {};
+      const wasVariable = owner.mode === "Variable";
+      const patch = { [f]: v };
+      /* Picking a fee type starts the fund on the fee it already carries, so
+         nothing blanks out while the adviser decides on a figure. Its share of
+         the client fee if it has one, otherwise its share of the Proposed Fee. */
+      if (f === "mode" && v && owner.rows) {
+        const row = owner.rows.find(r => r.key === key);
+        const rov = (currentRun().overrides["row:" + key]) || {};
+        const share = row && row.feeShare != null ? row.feeShare
+          : row && owner.rateCardFee != null ? owner.rateCardFee * row.weight : null;
+        if (share != null) {
+          if (v === "Fixed Fee" && rov.fee == null) patch.fee = Math.round(share);
+          if (v === "Percentage" && rov.pct == null && row.valueUsed > 0) patch.pct = Math.round(share) / row.valueUsed;
+        }
+      }
+      setOverride("row", key, patch);
       if (v && f === "mode" && !wasVariable) {
         const row = state.calc.rows.find(r => r.key === key);
         if (row) toast(row.masterName + " is now priced fund by fund.");
@@ -8398,8 +8890,10 @@ function wire() {
       const cap = Math.floor(r.capValue);
       /* Match how the fund is already priced rather than switching it to a
          fixed fee behind the adviser's back. */
-      if (r.feeMode === "Percentage" && r.valueUsed > 0) setOverride("row", r.key, { pct: cap / r.valueUsed });
-      else setOverride("row", r.key, { mode: "Fixed Fee", fee: cap });
+      /* A typed platform amount would otherwise stay over the line. */
+      const pay = { paymentAmount: null, payPlatform: null, payDirect: null };
+      if (r.feeMode === "Percentage" && r.valueUsed > 0) setOverride("row", r.key, { pct: cap / r.valueUsed, ...pay });
+      else setOverride("row", r.key, { mode: "Fixed Fee", fee: cap, ...pay });
       markInProgress();
       render();
       toast((r.fund ? r.fund.name : "Fund") + " brought to its cap of " + money(cap) + ".", "good");
@@ -8418,6 +8912,8 @@ function wire() {
     }));
   document.querySelectorAll("[data-addfund]").forEach(el =>
     el.addEventListener("click", () => openAddFundDialog(el.dataset.addfund)));
+  document.querySelectorAll("[data-editval]").forEach(el =>
+    el.addEventListener("click", () => openEditValueDialog(el.dataset.editval)));
   document.querySelectorAll("[data-payall]").forEach(el =>
     el.addEventListener("click", () => openPayAllDialog(el.dataset.payall)));
   /* Comments grow with what is typed rather than hiding it behind a scrollbar.
@@ -8435,6 +8931,19 @@ function wire() {
       state.expanded[el.dataset.exp] = !state.expanded[el.dataset.exp];
       render();
     }));
+  /* Expand all / Collapse all acts on the clients on screen, so a search or a
+     filter narrows what it opens. */
+  const xb = $("#btnExpandAll");
+  if (xb) {
+    const ids = [...document.querySelectorAll("[data-exp]")].map(e => e.dataset.exp);
+    const allOpen = ids.length > 0 && ids.every(id => state.expanded[id]);
+    xb.textContent = allOpen ? "Collapse all" : "Expand all";
+    xb.hidden = !ids.length;
+    xb.addEventListener("click", () => {
+      for (const id of ids) { if (allOpen) delete state.expanded[id]; else state.expanded[id] = true; }
+      render();
+    });
+  }
   document.querySelectorAll("[data-expa]").forEach(el =>
     el.addEventListener("click", () => {
       state.expandedAdviser[el.dataset.expa] = !state.expandedAdviser[el.dataset.expa];
@@ -8979,6 +9488,8 @@ function wire() {
   /* --- settings --- */
   document.querySelectorAll("[data-delrun]").forEach(el =>
     el.addEventListener("click", () => confirmDeleteRun(el.dataset.delrun)));
+  if ($("#auditBox") && can("settings")) fillAudit(false);
+  if ($("#btnAuditRefresh")) $("#btnAuditRefresh").addEventListener("click", () => fillAudit(true));
   if ($("#btnCheckConn")) $("#btnCheckConn").addEventListener("click", async () => {
     const btn = $("#btnCheckConn"), box = $("#connResult");
     btn.disabled = true;
@@ -9413,6 +9924,9 @@ function openAddFundDialog(masterId) {
     '<input type="number" step="1" id="afValue" value="0"></div>' +
     '<div class="spacer"></div><div class="field"><label>Fee for this fund (optional)</label>' +
     '<input type="number" step="1" id="afFee" placeholder="leave blank to keep the client on one fee"></div>' +
+    '<div class="spacer"></div><div class="field"><label>Reason (if needed)</label>' +
+    '<textarea id="afReason" rows="2" style="width:100%" placeholder="e.g. Replacing the BT Super account, rolled over in May"></textarea></div>' +
+    '<div class="small muted" style="margin-top:4px">Shown on the fund and to your regional manager.</div>' +
     '<div id="afWarn" class="small" style="margin-top:10px"></div>';
 
   showDialog("Add a fund to " + m.name, body, "Add fund", () => {
@@ -9420,9 +9934,13 @@ function openAddFundDialog(masterId) {
     if (!name) { toast("Give the fund a name.", "bad"); return false; }
     const uid = "f" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const feeRaw = $("#afFee").value;
+    const reason = ($("#afReason").value || "").trim().slice(0, 300);
     setAddedFunds(masterId, addedFunds(currentRun(), masterId).concat([{
-      uid, name, vendor: $("#afVendor").value.trim(), value: num($("#afValue").value)
+      uid, name, vendor: $("#afVendor").value.trim(), value: num($("#afValue").value),
+      reason: reason || undefined, addedBy: noteAuthor()
     }]));
+    const t = trailWith(masterId, "fundAdded", name + (reason ? " — " + reason : ""));
+    if (t) setOverride("master", masterId, { trail: t });
     if (feeRaw !== "") setOverride("row", "add~" + uid, { mode: "Fixed Fee", fee: num(feeRaw) });
     state.expanded[masterId] = true;
     markInProgress();
@@ -9444,6 +9962,58 @@ function openAddFundDialog(masterId) {
     };
     $("#afFee").addEventListener("input", sync);
     sync();
+  });
+}
+
+/* Correcting a balance Xplan has wrong. The Xplan figure is never touched — the
+   typed one sits over it, the reason is required, and the manager is told on
+   submission. Putting the Xplan figure back is one button. */
+function openEditValueDialog(key) {
+  const r = state.calc.rows.find(x => x.key === key);
+  const m = r && state.calc.masters.find(x => x.masterId === r.masterId);
+  if (!r || !m) return;
+  const xplan = Math.max(r.value, 0);
+  const body =
+    '<div class="kv" style="margin-bottom:16px">' +
+    '<div class="k">Client</div><div class="v">' + esc(m.name) + "</div>" +
+    '<div class="k">Account</div><div class="v">' + esc(fundLabel(r)) + "</div>" +
+    '<div class="k">Xplan balance</div><div class="v">' + money(xplan) + "</div></div>" +
+    '<div class="field"><label>Correct balance</label>' +
+    '<input type="number" step="1" id="evValue" value="' + Math.round(r.valueUsed) + '"></div>' +
+    '<div class="spacer"></div><div class="field"><label>Why is the Xplan figure wrong?</label>' +
+    '<textarea id="evNote" rows="3" style="width:100%" placeholder="e.g. Platform statement at 30 June shows $412,880">' +
+    esc(r.valueNote) + "</textarea></div>" +
+    '<div class="small muted" style="margin-top:6px">Required. Your regional manager sees the change and the reason.</div>' +
+    (r.valueEdited ? '<div class="spacer"></div><button class="btn ghost btn-sm" id="evReset">Put back the Xplan figure</button>' : "");
+
+  showDialog("Edit balance", body, "Save balance", () => {
+    const raw = $("#evValue").value;
+    const note = ($("#evNote").value || "").trim().slice(0, 300);
+    if (raw === "" || num(raw) < 0) { toast("Type the correct balance.", "bad"); return false; }
+    if (Math.round(num(raw)) === Math.round(xplan) && !r.valueEdited) { toast("That is the Xplan figure already."); return true; }
+    if (note.length < 5) {
+      toast("Say why the balance is changing — your regional manager sees this.", "bad");
+      const box = $("#evNote"); if (box) box.focus();
+      return false;
+    }
+    setOverride("row", key, { value: num(raw), valueNote: note, valueBy: noteAuthor() });
+    const t = trailWith(m.masterId, "valueEdited", fundLabel(r) + ": " + money(xplan) + " → " + money(num(raw)) + " — " + note);
+    if (t) setOverride("master", m.masterId, { trail: t });
+    markInProgress();
+    render();
+    toast("Balance changed. The Xplan figure is still shown beside it.", "good");
+    return true;
+  }, () => {
+    const reset = $("#evReset");
+    if (reset) reset.addEventListener("click", () => {
+      setOverride("row", key, { value: null, valueNote: null, valueBy: null });
+      const t = trailWith(m.masterId, "valueReset", fundLabel(r) + ": back to " + money(xplan));
+      if (t) setOverride("master", m.masterId, { trail: t });
+      markInProgress();
+      reset.closest(".modal").querySelector("[data-x]").click();
+      render();
+      toast("Back to the Xplan balance.");
+    });
   });
 }
 
@@ -9535,6 +10105,7 @@ function reportFlags(m) {
   if (m.underMinBalance.length) f.push("under platform minimum");
   if (m.mode === "Variable" && m.unsetFunds) f.push(m.unsetFunds + " fund" + (m.unsetFunds > 1 ? "s" : "") + " unset");
   if (m.paymentShort) f.push("payment short");
+  if ((m.editedFunds || []).length) f.push("balance edited");
   return f;
 }
 
