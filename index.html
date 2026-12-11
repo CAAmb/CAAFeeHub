@@ -791,7 +791,7 @@ const OPTIONAL_LISTS = ["notifications", "csa", "audit"];
 /* The app never sends email. It writes a row and a Power Automate flow sends
    it, which keeps Mail.Send off this application's permissions, keeps the
    wording editable by the business, and leaves a record of every message. */
-const NOTIFY_KINDS = ["Review ready", "Reminder", "Completed", "Approved", "Returned",
+const NOTIFY_KINDS = ["Review ready", "Review opened", "Reminder", "Completed", "Approved", "Returned",
                       "CSA due soon", "CSA due today", "CSA overdue", "CSA outstanding"];
 const NOTIFY_STATUS = ["Scheduled", "Queued", "Sent", "Failed", "Cancelled"];
 const REMINDER_DAYS = 7;
@@ -1087,7 +1087,7 @@ const EMPTY_RATE_CARD = {
    This is not Coastal pricing — it is the platform's own limit on ongoing
    advice fees, so it is a compliance ceiling rather than a preference. A fund
    may cap by percentage of the balance, by dollars, or both; both means the
-   lower of the two binds, which is how "1.10% pa, capped at $5,500" reads.
+   lower of the two binds, which is how "1.00% pa, capped at $5,000" reads.
 
    `aliases` does double duty: it matches Xplan's vendor and subfund text onto
    the fund, and it is what recovers a platform when Xplan reports vendor N/A. */
@@ -1347,7 +1347,7 @@ function fundCap(fund, balance, card) {
   if (fund.capPct > 0) parts.push({ kind: "percentage", value: toOurBasis(fund.capPct / 100 * Math.max(balance, 0)) });
   if (fund.capAmount > 0) parts.push({ kind: "dollar", value: toOurBasis(fund.capAmount) });
   if (!parts.length) return null;
-  /* "2.20% pa, capped at $18,000" — the lower of the two is what binds. */
+  /* "2.00% pa, capped at $10,000" — the lower of the two is what binds. */
   return parts.reduce((lo, p) => p.value < lo.value ? p : lo);
 }
 
@@ -2246,7 +2246,7 @@ function auditSnapshot(what) {
 }
 function auditSetBase(what) { audit.base[what] = JSON.stringify(auditSnapshot(what)); }
 
-/* Flattens to "categories › Platinum › annual" = 22000. Array items are named by
+/* Flattens to "categories › Gold › annual" = 10000. Array items are named by
    their `name` where they have one, so a change reads as the thing it is to. */
 function auditFlat(o, prefix, out) {
   if (Array.isArray(o)) {
@@ -2618,9 +2618,32 @@ async function notifyRunOpened(run) {
           "\n\n" + REVIEW_OFFER_LINE }));
     }
   }
+  const adviserRows = rows.length;
+
+  /* Managers hear once that the month has gone out, with the advisers in their
+     region named, and follow it from Approvals. Same "already queued" test, so
+     pressing Notify advisers again does not email them twice. */
+  const link = location.origin + location.pathname + "#approvals";
+  const managers = state.advisers.filter(x => x.active !== false && x.role === "Manager" && x.email);
+  for (const mgr of managers) {
+    if (has(mgr.name, "Review opened")) continue;
+    const mine = advisers.filter(a => regionalManagersFor(a).some(x => x.name === mgr.name));
+    const total = state.calc.masters.length;
+    const theirs = mine.length
+      ? "\n\nIn your region (" + mine.length + " adviser" + (mine.length === 1 ? "" : "s") + "):\n" +
+        mine.map(a => "  " + a).join("\n")
+      : "";
+    rows.push(notifyRow({ run: run.key, adviser: mgr.name, to: mgr.email, kind: "Review opened", status: "Queued",
+      message: greeting(mgr.name) + "The " + monthLabel(run.key) + " fee review has gone to " +
+        advisers.length + " adviser" + (advisers.length === 1 ? "" : "s") + " (" + total + " client" +
+        (total === 1 ? "" : "s") + "). They have " + REMINDER_DAYS + " days to finish." + theirs +
+        "\n\nAs each review is submitted it appears in Approvals in the Fee Hub:\n" + link }));
+  }
+  const managerRows = rows.length - adviserRows;
+
   const sent = await sendNotifications(rows);
-  return { queued: sent, advisers: advisers.length, noEmail,
-           alreadyHad: advisers.length - noEmail.length - (rows.length / 2) };
+  return { queued: sent, advisers: advisers.length, noEmail, managers: managerRows,
+           alreadyHad: advisers.length - noEmail.length - (adviserRows / 2) };
 }
 
 /* =========================================================================
@@ -2782,7 +2805,8 @@ function reportNotifyResult(res) {
     toast("Every adviser already had their invitation — nothing new to queue.");
     return;
   }
-  toast(res.queued + " messages queued for " + (res.advisers - res.noEmail.length) + " advisers.", "good");
+  toast(res.queued + " messages queued for " + (res.advisers - res.noEmail.length) + " advisers" +
+    (res.managers ? " and " + res.managers + " manager" + (res.managers === 1 ? "" : "s") : "") + ".", "good");
 }
 
 /* Submitting tells the regional manager, and says whether the book needs an
@@ -3558,7 +3582,7 @@ function excelDate(v) {
 
 /* The service tier, dug out of the thread name. That column is typed by hand
    and arrives fifteen different ways for the same four tiers — "… 01/11/2026
-   Basic", "… - 01/11/2026 - Essential", "…- 01/01/2027- Essential ", and a
+   Gold", "… - 01/11/2026 - Gold", "…- 01/01/2027- Gold ", and a
    couple with no tier at all. Strip the title and the date and whatever is left
    is the tier; an empty answer is honest rather than guessed. */
 function csaTier(threadName) {
@@ -3925,8 +3949,8 @@ function calculate(run) {
      is used, the choice is deliberate rather than an accident of sort order:
      a name the category mapping points at (so a real tier) beats one that is
      not, and a word beats a single letter. Ties keep the last alphabetically,
-     which is what this has always shown — so A, B and Private Wealth still read
-     as Private Wealth. */
+     which is what this has always shown — so A, B and Gold still read
+     as Gold. */
   const aliasTargets = new Set(Object.values(rc.aliases || {}).map(s => String(s).toLowerCase()));
   const speaksFor = c => (aliasTargets.has(String(c.name).toLowerCase()) ? 2 : 0) +
                          (String(c.name).trim().length > 1 ? 1 : 0);
@@ -4100,7 +4124,7 @@ function calculate(run) {
     m.surcharge = surchargeFor(m.totalFum, rc.surchargeBands);                  // AI
 
     /* A category prices either because its name is on the card, or because it is
-       mapped to one. Mapping wins, so "C" can be sent to Platinum even though a
+       mapped to one. Mapping wins, so "C" can be sent to Gold even though a
        literal "C" also sits on the card at a different price. */
     m.mappedTo = rc.aliases[m.category] || null;
     const lookup = m.mappedTo || m.category;
@@ -4930,7 +4954,8 @@ async function startSession() {
     startLiveUpdates();
     /* A reminder email links straight to the tracker, so honour the fragment it
        arrives with rather than dropping the adviser on the dashboard. */
-    if (location.hash === "#csa" && visibleViews().some(v => v.id === "csa")) state.view = "csa";
+    const linked = location.hash.slice(1);
+    if (["csa", "approvals"].includes(linked) && visibleViews().some(v => v.id === linked)) state.view = linked;
     render();
     if (id.bootstrap) {
       toast("No Admin in the directory yet, so you are one. Add a real Admin row to close this.", "bad");
@@ -5149,7 +5174,7 @@ function renderTopActions() {
     if (advisers.size && !confirm(
       "Open " + monthLabel(r.key) + " for review?\n\n" + advisers.size +
       " adviser" + (advisers.size === 1 ? "" : "s") + " will be emailed now, and chased in " +
-      REMINDER_DAYS + " days if they have not finished.")) return;
+      REMINDER_DAYS + " days if they have not finished. Managers get one email saying it has gone out.")) return;
     setStatus("Open for Review");
     reportNotifyResult(await notifyRunOpened(r));
   });
@@ -6402,12 +6427,12 @@ function priceAdvice() {
   const fumFee = ladder.length ? surchargeFor(fum, ladder) : 0;
 
   /* December 2026: there is no package fee. The ongoing fee is the minimum
-     line — $3,600 for an existing client, $5,500 for a new one — plus anything
+     line — existing clients take the Rules minimum, new clients their own line — plus anything
      else on the CSA lines, plus the FUM ladder. That fee then decides the
      package: the highest package whose `from` it reaches, one set of thresholds
      for new and existing alike. A fee under every threshold is still the first
      package. (Before this, the FUM band picked the package and its fee replaced
-     the minimum, which charged an existing client $5,500 + FUM.) */
+     the minimum, which over-charged existing clients.) */
   const packs = [...(p.packages || [])].sort((a, b) => num(a.from) - num(b.from));
   let pack = null, packBand = null;
   const minLines = items.filter(i => i.section === "csa" && i.kind === "min" && !i.na && !i.suppressed);
@@ -7217,7 +7242,7 @@ function shortMoney(n) {
   n = num(n);
   const trim = v => String(+v.toFixed(2));
   if (n >= 1e6) return "$" + trim(n / 1e6) + "m";
-  /* Whole thousands: a band can stop at the client's own FUM, and "$532.01k"
+  /* Whole thousands: a band can stop at the client's own FUM, and "$250.37k"
      is noise in small print — the exact figure is on the line above it. */
   if (n >= 1e3) return "$" + Math.round(n / 1e3) + "k";
   return money(n);
@@ -7667,7 +7692,7 @@ function reviewSections(ro) {
           "The upper one is whatever sits just below the next tier, so the tiers always meet and no client can fall " +
           "between two of them. Move a tier's lower limit and the one beneath it grows or shrinks to match." +
           "<br><br>Tiers sharing a lower limit share a band &mdash; <code>A</code>, <code>B</code> and " +
-          "<code>Private Wealth</code> at 22,000 are three names for the same tier. That is what the " +
+          "<code>Gold</code> at the same limit are three names for the same tier. That is what the " +
           "<strong>Category mapping</strong> section is for if you would rather keep one row per tier and point the " +
           "Xplan codes at it." +
           "<br><br><strong>The tier follows the fee.</strong> Every client is priced the same way &mdash; the " +
@@ -8185,7 +8210,7 @@ function pricingSections(ro) {
    by position in `rc.categories` and this list is sorted. */
 function categoryBands(rc) {
   const rows = (rc.categories || []).map((c, i) => ({ c, i, from: num(c.annual) }));
-  /* Several tiers share a floor — A, B and Private Wealth all start at 22,000 —
+  /* Several tiers share a floor — A, B and Gold all start at the same figure —
      so the ceiling comes from the next *distinct* floor. Taking it from the next
      row would give the first of any duplicate pair a band ending below where it
      starts. */
@@ -8252,7 +8277,7 @@ function fundCapBody() {
 
   let html = '<ul class="small muted" style="margin:0 0 14px;padding-left:18px;line-height:1.65">' +
     "<li><strong>Cap % and Cap $</strong> &mdash; set either, or both. With both, the <strong>lower</strong> of the two binds, " +
-      "which is how &ldquo;2.20% pa, capped at $18,000&rdquo; reads. Percentages are typed as written: <code>2.2</code> means 2.20%. " +
+      "which is how &ldquo;2.00% pa, capped at $10,000&rdquo; reads. Percentages are typed as written: <code>2.2</code> means 2.20%. " +
       "A platform with no cap gets <code>0</code> in both, and still needs a row.</li>" +
     "<li><strong>Also matched on</strong> &mdash; other names Xplan might use for this fund. <strong>Put each on its own line.</strong> " +
       "Commas and semicolons work too, so pasting <code>CFS, FirstChoice, FirstWrap</code> splits into three. " +
@@ -8350,9 +8375,8 @@ function categoryMappingBody() {
   if (!c) return '<div class="muted">Load a run to map its categories.</div>';
 
   const options = rc.categories.map(x => x.name);
-  let html = '<div class="banner warn" style="margin-bottom:14px">The letter codes changed meaning between the old and new ' +
-    'tables &mdash; old <strong>B</strong> was Exclusive, new <strong>B</strong> is Platinum; old <strong>C</strong> was Platinum, new ' +
-    '<strong>C</strong> is Essential. Xplan codes were stamped under the old scheme, so map them deliberately rather than letting the ' +
+  let html = '<div class="banner warn" style="margin-bottom:14px">Letter codes can change meaning when the tiers are ' +
+    'redrawn. Xplan codes stay stamped under the old scheme, so map them deliberately rather than letting the ' +
     'name match do it.</div>' +
     '<table><thead><tr><th>Xplan category</th><th class="num">Clients</th><th class="num">Was worth (old table)</th>' +
     '<th>Maps to</th><th class="num">Rate applied</th><th>State</th></tr></thead><tbody>';
